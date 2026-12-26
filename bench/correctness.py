@@ -50,9 +50,10 @@ def load_model_and_tokenizer(model_name: str, dtype: torch.dtype):
 def make_prompts(tokenizer, lengths: list[int], seed: int) -> list[dict[str, Any]]:
     """Deterministic prompts of requested token lengths."""
     rng = random.Random(seed)
-    vocab = tokenizer.get_vocab()
-    # prefer common printable tokens to avoid special-only weirdness
-    candidates = [tid for tok, tid in vocab.items() if tid not in tokenizer.all_special_ids]
+    special = set(tokenizer.all_special_ids)
+    # get_vocab() order differs between processes: sort by id, otherwise the same
+    # seed yields different prompts on every run.
+    candidates = sorted(tid for tid in set(tokenizer.get_vocab().values()) if tid not in special)
     if not candidates:
         candidates = list(range(tokenizer.vocab_size))
     prompts = []
@@ -62,16 +63,52 @@ def make_prompts(tokenizer, lengths: list[int], seed: int) -> list[dict[str, Any
     return prompts
 
 
-def hf_generate_tokens(model, input_ids: list[int], out_len: int) -> list[int]:
+def top2_margin(logits: torch.Tensor) -> float:
+    top = torch.topk(logits, 2).values
+    return float(top[0] - top[1])
+
+
+def hf_generate_tokens(model, input_ids: list[int], out_len: int, on_logits=None) -> list[int]:
+    """HF ``generate`` reference: greedy, exactly ``out_len`` tokens.
+
+    Forced length means "ignore EOS", the same contract as LLMEngine.add_request:
+    EOS is an ordinary token that may be emitted. ``min_new_tokens`` must not be
+    used here, because it masks the EOS logit and so changes the argmax.
+    ``on_logits(step, logits)`` receives the raw logits of every generated step.
+    """
+    from transformers import LogitsProcessorList
+
     inp = torch.tensor([input_ids], dtype=torch.long)
+    processors = LogitsProcessorList()
+    if on_logits is not None:
+        def record(ids, scores):
+            on_logits(ids.shape[1] - len(input_ids), scores[0].detach().float().cpu())
+            return scores
+
+        processors.append(record)
     with torch.inference_mode():
         out = model.generate(
             inp,
+            # Explicit mask: without an EOS id HF would infer one and hide pad tokens.
+            attention_mask=torch.ones_like(inp),
             max_new_tokens=out_len,
-            min_new_tokens=out_len,
+            eos_token_id=None,
             do_sample=False,
+            logits_processor=processors,
         )
-    return out[0, -out_len:].tolist()
+    tokens = out[0, len(input_ids):].tolist()
+    if len(tokens) != out_len:
+        raise RuntimeError(f"HF reference generated {len(tokens)} tokens, expected {out_len}")
+    return tokens
+
+
+def hf_reference(model, input_ids: list[int], out_len: int) -> tuple[list[int], list[float]]:
+    """HF tokens plus the top1-top2 logit margin of every step."""
+    margins: list[float] = []
+    tokens = hf_generate_tokens(
+        model, input_ids, out_len, on_logits=lambda _step, logits: margins.append(top2_margin(logits))
+    )
+    return tokens, margins
 
 
 def hf_greedy_logits_steps(model, input_ids: list[int], steps: int) -> list[dict[str, Any]]:
@@ -83,7 +120,7 @@ def hf_greedy_logits_steps(model, input_ids: list[int], steps: int) -> list[dict
     with torch.inference_mode():
         for step in range(steps):
             out = model(cur_input, past_key_values=past, use_cache=True)
-            logits = out.logits[0, -1, :].detach().float().cpu()
+            logits = out.logits[0, -1, :].detach().float().cpu().clone()
             next_id = int(torch.argmax(logits))
             collected.append({"step": step, "next_id": next_id, "logits": logits})
             past = out.past_key_values
@@ -174,7 +211,7 @@ def paged_greedy_logits_steps(model, input_ids: list[int], steps: int, block_siz
     flat = torch.tensor([input_ids], dtype=torch.long)
     with torch.inference_mode():
         logits_t = run_paged_forward(model, ctx, flat)
-    logits = logits_t[0, -1, :].detach().float().cpu()
+    logits = logits_t[0, -1, :].detach().float().cpu().clone()
     next_id = int(torch.argmax(logits))
     collected.append({"step": 0, "next_id": next_id, "logits": logits})
     seq.append_token(next_id)
@@ -191,7 +228,7 @@ def paged_greedy_logits_steps(model, input_ids: list[int], steps: int, block_siz
         flat = torch.tensor([token], dtype=torch.long)
         with torch.inference_mode():
             logits_t = run_paged_forward(model, ctx, flat)
-        logits = logits_t[0, -1, :].detach().float().cpu()
+        logits = logits_t[0, -1, :].detach().float().cpu().clone()
         next_id = int(torch.argmax(logits))
         collected.append({"step": step, "next_id": next_id, "logits": logits})
         seq.append_token(next_id)
@@ -201,9 +238,17 @@ def paged_greedy_logits_steps(model, input_ids: list[int], steps: int, block_siz
 
 
 def paged_teacher_forced_logits_steps(model, input_ids, ref_tokens, steps, block_size, total_blocks, max_model_len) -> list[dict[str, Any]]:
+    """Lista wszystkich kroków z iter_paged_teacher_forced_logits."""
+    return list(iter_paged_teacher_forced_logits(
+        model, input_ids, ref_tokens, steps, block_size, total_blocks, max_model_len
+    ))
+
+
+def iter_paged_teacher_forced_logits(model, input_ids, ref_tokens, steps, block_size, total_blocks, max_model_len):
     """Paged logity z teacher-forcing: w kroku t input = ref_tokens[0..t-1] (identyczny prefix co HF).
 
-    Zwraca listę słników {step, next_id (z paged), logits} dla kroków 0..steps-1.
+    Generuje słowniki {step, next_id (z paged), logits} dla kroków 0..steps-1
+    (strumieniowo: pełne logity długich wyjść nie mieszczą się w RAM).
     Bramka kroku 1: max |logit_paged - logit_hf| <= TEACHER_FORCE_LOGIT_THRESHOLD.
     Rozbieżność tokenów dozwolona tylko gdy top1-top2 <= NEAR_TIE_MARGIN_THRESHOLD.
     """
@@ -222,17 +267,17 @@ def paged_teacher_forced_logits_steps(model, input_ids, ref_tokens, steps, block
                     max_num_batched_tokens=max_model_len, block_size=block_size,
                     allocator=mgr.get_allocator(), max_model_len=max_model_len)
     eng = LLMEngine(kv_cache_manager=mgr, scheduler=sch, model=model)
-    seq = eng.add_request(input_ids, max_tokens=steps + 1)
-    collected = []
+    seq = eng.add_request(input_ids, max_tokens=steps)
     out = sch.schedule()
     assert len(out.scheduled_prefills) == 1
     ctx = PagedStepContext(mgr, [seq], [0], [len(input_ids)])
     flat = torch.tensor([input_ids], dtype=torch.long)
     with torch.inference_mode():
         logits_t = run_paged_forward(model, ctx, flat)
-    logits = logits_t[0, -1, :].detach().float().cpu()
+    # clone: widok trzymałby w pamięci logity całego prefillu
+    logits = logits_t[0, -1, :].detach().float().cpu().clone()
     next_id = int(torch.argmax(logits))
-    collected.append({"step": 0, "next_id": next_id, "logits": logits})
+    yield {"step": 0, "next_id": next_id, "logits": logits}
     seq.append_token(int(ref_tokens[0]))
     for step in range(1, steps):
         if seq.is_finished():
@@ -248,13 +293,11 @@ def paged_teacher_forced_logits_steps(model, input_ids, ref_tokens, steps, block
         flat = torch.tensor([token], dtype=torch.long)
         with torch.inference_mode():
             logits_t = run_paged_forward(model, ctx, flat)
-        logits = logits_t[0, -1, :].detach().float().cpu()
+        logits = logits_t[0, -1, :].detach().float().cpu().clone()
         next_id = int(torch.argmax(logits))
-        collected.append({"step": step, "next_id": next_id, "logits": logits})
+        yield {"step": step, "next_id": next_id, "logits": logits}
         seq.append_token(int(ref_tokens[step]))
     sch.free_sequence(seq)
-    del mgr, sch, eng
-    return collected
 
 
 def compare_sequences(ref: list[int], got: list[int]) -> dict[str, Any]:
@@ -281,9 +324,19 @@ def compare_logits(ref_steps: list[dict[str, Any]], got_steps: list[dict[str, An
         m = float(diff.max().item()) if diff.numel() else 0.0
         mean = float(diff.mean().item()) if diff.numel() else 0.0
         per_step.append({"step": i, "max_abs_diff": m, "mean_abs_diff": mean, "argmax_match": ref_steps[i]["next_id"] == got_steps[i]["next_id"]})
-        if m > max_abs:
-            max_abs = m
+        if math.isnan(m) or m > max_abs:
+            max_abs = math.inf if math.isnan(m) else m
     return {"steps_compared": n, "max_abs_diff": max_abs, "per_step": per_step}
+
+
+def explain_divergence(cmp: dict[str, Any], margins: list[float]) -> dict[str, Any]:
+    """Opis pierwszej rozbieżności względem HF (diagnostyka, nie zmienia bramek)."""
+    idx = cmp["first_diff_index"]
+    margin = margins[idx] if idx is not None and idx < len(margins) else None
+    return {
+        "hf_margin_at_diff": margin,
+        "near_tie": margin is not None and margin <= NEAR_TIE_MARGIN_THRESHOLD,
+    }
 
 
 def check_no_aliasing(sch) -> list[str]:
@@ -316,7 +369,7 @@ def run_single_cases(args, model_name, prompts, block_sizes, out_len, max_model_
     model_hf, _tok = load_model_and_tokenizer(model_name, torch.float32)
     for p in prompts:
         try:
-            p["hf_tokens"] = hf_generate_tokens(model_hf, p["token_ids"], out_len)
+            p["hf_tokens"], p["hf_margins"] = hf_reference(model_hf, p["token_ids"], out_len)
             p["hf_logits"] = hf_greedy_logits_steps(model_hf, p["token_ids"], LOGIT_STEPS)
         except Exception as e:
             p["hf_error"] = f"{type(e).__name__}: {e}\n{traceback.format_exc()}"
@@ -366,7 +419,10 @@ def run_single_cases(args, model_name, prompts, block_sizes, out_len, max_model_
                     model_paged, p["token_ids"], p["hf_tokens"], LOGIT_STEPS, bs, tb, max_model_len
                 )
                 tf_cmp = compare_logits(p["hf_logits"], tf_logits)
-                tf_pass = tf_cmp["max_abs_diff"] <= TEACHER_FORCE_LOGIT_THRESHOLD
+                tf_pass = (
+                    tf_cmp["steps_compared"] == LOGIT_STEPS
+                    and tf_cmp["max_abs_diff"] <= TEACHER_FORCE_LOGIT_THRESHOLD
+                )
 
                 # 3) Paged vs paged bitowo (BRAMKA)
                 got_tokens2, mgr2, sch2, eng2 = paged_generate_tokens(
@@ -397,6 +453,7 @@ def run_single_cases(args, model_name, prompts, block_sizes, out_len, max_model_
                     # informacja tylko - nie bramka
                     "token_match": seq_cmp["match"],
                     "first_diff_index": seq_cmp["first_diff_index"],
+                    **explain_divergence(seq_cmp, p["hf_margins"]),
                     # bramki
                     "teacher_forcing_pass": tf_pass,
                     "teacher_forcing_max_abs_diff": tf_cmp["max_abs_diff"],
@@ -427,7 +484,7 @@ def run_batch_cases(model_name, prompts, block_sizes, out_len, max_model_len, ba
     max_b = max(batch_sizes)
     batch = prompts[:max_b]
     model_hf, _ = load_model_and_tokenizer(model_name, torch.float32)
-    refs = {p["id"]: hf_generate_tokens(model_hf, p["token_ids"], out_len) for p in batch}
+    refs = {p["id"]: hf_reference(model_hf, p["token_ids"], out_len) for p in batch}
     del model_hf
 
     model_paged, _ = load_model_and_tokenizer(model_name, torch.float32)
@@ -467,11 +524,18 @@ def run_batch_cases(model_name, prompts, block_sizes, out_len, max_model_len, ba
                 eng = LLMEngine(kv_cache_manager=mgr, scheduler=sch, model=model_paged)
                 seqs = [eng.add_request(p["token_ids"], max_tokens=out_len) for p in sub]
                 steps = 0
+                aliasing = []
                 while eng.has_unfinished_requests() and steps < out_len + 50:
                     eng.step()
                     steps += 1
+                    # W trakcie pracy: po zakończeniu tabele bloków są już zwolnione
+                    # i kontrola nie miałaby czego porównać.
+                    aliasing.extend(check_no_aliasing(sch))
+                if eng.has_unfinished_requests():
+                    raise RuntimeError(f"batch run exceeded step limit (steps={steps})")
                 for p, seq in zip(sub, seqs):
-                    cmp = compare_sequences(refs[p["id"]], list(seq.output_token_ids))
+                    ref_tokens, ref_margins = refs[p["id"]]
+                    cmp = compare_sequences(ref_tokens, list(seq.output_token_ids))
                     results.append({
                         "scenario": "batch",
                         "batch_size": bsz,
@@ -482,10 +546,10 @@ def run_batch_cases(model_name, prompts, block_sizes, out_len, max_model_len, ba
                         "status": "ok",
                         "token_match": cmp["match"],
                         "first_diff_index": cmp["first_diff_index"],
+                        **explain_divergence(cmp, ref_margins),
                         "steps": steps,
                     })
                 # bramka: brak aliasingu bloków między sekwencjami
-                aliasing = check_no_aliasing(sch)
                 free = mgr.get_allocator().get_num_free_blocks()
                 results.append({
                     "scenario": "batch_meta",
@@ -510,8 +574,8 @@ def run_preemption_cases(model_name, prompts, block_sizes, out_len, max_model_le
         return results
     p1, p2 = prompts[0], prompts[1]
     model_hf, _ = load_model_and_tokenizer(model_name, torch.float32)
-    ref1 = hf_generate_tokens(model_hf, p1["token_ids"], out_len)
-    ref2 = hf_generate_tokens(model_hf, p2["token_ids"], out_len)
+    ref1, margins1 = hf_reference(model_hf, p1["token_ids"], out_len)
+    ref2, margins2 = hf_reference(model_hf, p2["token_ids"], out_len)
     del model_hf
 
     model_paged, _ = load_model_and_tokenizer(model_name, torch.float32)
@@ -520,6 +584,34 @@ def run_preemption_cases(model_name, prompts, block_sizes, out_len, max_model_le
     from app.model.paged_attention import register_paged_attention
     from app.scheduler.scheduler import Scheduler
     register_paged_attention(model_paged)
+
+    def run_pair(block_size: int, total_blocks: int):
+        mgr = PagedKVCacheManager.from_model_config(
+            model_paged.config,
+            total_blocks=total_blocks,
+            block_size=block_size,
+            dtype=torch.float32,
+            device="cpu",
+            total_cpu_blocks=max(2, total_blocks),
+        )
+        sch = Scheduler(
+            kv_cache_manager=mgr,
+            max_batch_size=2,
+            max_num_batched_tokens=max_model_len,
+            block_size=block_size,
+            allocator=mgr.get_allocator(),
+            max_model_len=max_model_len,
+        )
+        eng = LLMEngine(kv_cache_manager=mgr, scheduler=sch, model=model_paged)
+        s1 = eng.add_request(p1["token_ids"], max_tokens=out_len)
+        s2 = eng.add_request(p2["token_ids"], max_tokens=out_len)
+        steps = 0
+        while eng.has_unfinished_requests() and steps < out_len * 6 + 50:
+            eng.step()
+            steps += 1
+        if eng.has_unfinished_requests():
+            raise RuntimeError(f"preemption run exceeded step limit (steps={steps})")
+        return list(s1.output_token_ids), list(s2.output_token_ids), sch.preemption_count, steps
 
     for block_size in block_sizes:
         need1 = math.ceil((p1["length"] + out_len) / block_size)
@@ -531,44 +623,30 @@ def run_preemption_cases(model_name, prompts, block_sizes, out_len, max_model_le
             f"total_blocks={tb}", flush=True,
         )
         try:
-            mgr = PagedKVCacheManager.from_model_config(
-                model_paged.config,
-                total_blocks=tb,
-                block_size=block_size,
-                dtype=torch.float32,
-                device="cpu",
-                total_cpu_blocks=max(2, tb),
-            )
-            sch = Scheduler(
-                kv_cache_manager=mgr,
-                max_batch_size=2,
-                max_num_batched_tokens=max_model_len,
-                block_size=block_size,
-                allocator=mgr.get_allocator(),
-                max_model_len=max_model_len,
-            )
-            eng = LLMEngine(kv_cache_manager=mgr, scheduler=sch, model=model_paged)
-            s1 = eng.add_request(p1["token_ids"], max_tokens=out_len)
-            s2 = eng.add_request(p2["token_ids"], max_tokens=out_len)
-            steps = 0
-            while eng.has_unfinished_requests() and steps < out_len * 6 + 50:
-                eng.step()
-                steps += 1
-            c1 = compare_sequences(ref1, list(s1.output_token_ids))
-            c2 = compare_sequences(ref2, list(s2.output_token_ids))
+            out1, out2, preemptions, steps = run_pair(block_size, tb)
+            # Kontrola: ta sama para bez presji pamięci. Oddziela skutek preempcji
+            # od różnic numerycznych, które paged ma i bez niej.
+            free1, free2, control_preemptions, _ = run_pair(block_size, need1 + need2 + 1)
+            c1 = compare_sequences(ref1, out1)
+            c2 = compare_sequences(ref2, out2)
             res = {
                 "scenario": "preemption",
                 "block_size": block_size,
                 "total_blocks": tb,
-                "preemptions": sch.preemption_count,
+                "preemptions": preemptions,
                 "steps": steps,
-                "seq1": {"prompt_id": p1["id"], "token_match": c1["match"], "first_diff_index": c1["first_diff_index"], "len": len(s1.output_token_ids)},
-                "seq2": {"prompt_id": p2["id"], "token_match": c2["match"], "first_diff_index": c2["first_diff_index"], "len": len(s2.output_token_ids)},
+                "seq1": {"prompt_id": p1["id"], "token_match": c1["match"], "first_diff_index": c1["first_diff_index"], "len": len(out1), **explain_divergence(c1, margins1)},
+                "seq2": {"prompt_id": p2["id"], "token_match": c2["match"], "first_diff_index": c2["first_diff_index"], "len": len(out2), **explain_divergence(c2, margins2)},
+                "control_no_preemption": {
+                    "preemptions": control_preemptions,
+                    "seq1_vs_hf": compare_sequences(ref1, free1),
+                    "seq2_vs_hf": compare_sequences(ref2, free2),
+                    "preempted_equals_control": out1 == free1 and out2 == free2,
+                },
                 "status": "ok" if (c1["match"] and c2["match"]) else "mismatch",
                 "note": "Paged preemption frees blocks and restarts waiting seq from prompt; correctness requires identical final tokens.",
             }
             results.append(res)
-            del mgr, sch, eng
         except Exception as e:
             results.append({"scenario": "preemption", "block_size": block_size, "status": "error", "error": f"{type(e).__name__}: {e}", "traceback": traceback.format_exc()})
     del model_paged
@@ -640,6 +718,13 @@ def main() -> None:
     leak_cases = [r for r in all_results if r.get("scenario") in ("single", "batch_meta") and r.get("status") == "ok" and "no_leak" in r]
     leak_pass = all(r["no_leak"] for r in leak_cases) if leak_cases else None
 
+    # Preempcja musi faktycznie zajść i dać tokeny identyczne z HF.
+    pre_cases = [r for r in all_results if r.get("scenario") == "preemption"]
+    pre_pass = (
+        all(r.get("status") == "ok" and r.get("preemptions", 0) > 0 for r in pre_cases)
+        if pre_cases else None
+    )
+
     token_cases = [r for r in all_results if r.get("scenario") in ("single", "batch") and r.get("status") == "ok" and "token_match" in r]
     token_matches = [r for r in token_cases if r["token_match"]]
     errors = [r for r in all_results if r.get("status") in ("error", "hf_error")]
@@ -656,7 +741,8 @@ def main() -> None:
         "gate_paged_bitwise_pass": bitwise_pass,
         "gate_no_aliasing": alias_pass,
         "gate_no_block_leak": leak_pass,
-        "gate_all_pass": bool(tf_pass and bitwise_pass and alias_pass and leak_pass),
+        "gate_preemption_tokens_match": pre_pass,
+        "gate_all_pass": bool(tf_pass and bitwise_pass and alias_pass and leak_pass and pre_pass),
         # informacja tylko (odsetek identycznych sekwencji nie jest bramką)
         "token_cases": len(token_cases),
         "token_matches": len(token_matches),
@@ -669,7 +755,7 @@ def main() -> None:
         "summary": summary,
         "results": all_results,
         "notes": [
-            "Porównanie greedy, wymuszona długość wyjścia (min_new_tokens==max_new_tokens).",
+            "Porównanie greedy, wymuszona długość wyjścia (EOS ignorowany po obu stronach).",
             "Referencja HF liczona na osobnej instancji modelu (register_paged_attention modyfikuje model).",
             "Preempcja w paged schedulerze: free+requeue (restart od promptu) - oczekiwane identyczne tokeny końcowe.",
             "Logity porównywane na krokach prefill i kilku decode (LOGIT_STEPS).",
