@@ -150,56 +150,142 @@ void test_h1_swap_out_id_reuse() {
     // This is best-effort; main goal is detecting corruption.
 }
 
-void test_h1_controlled_stale_release() {
-    PageAllocator alloc(2, 4, 4, 1);
-    int a = alloc.allocate_block(); // 0, ref 1
-    CHECK_EQ(a, 0);
-    // simulate old table owning block 0 by keeping ref_count semantics:
-    // swap_out requires ref_count==1 and sets it to 0, pushes to free queue
-    alloc.swap_out(a);
-    // now allocate others to reuse id 0
-    int b = alloc.allocate_block(); // 1
-    int c = alloc.allocate_block(); // 0 reused, ref 1
-    CHECK_EQ(b, 1);
-    CHECK_EQ(c, 0);
-    // "old owner" calls free_block on id 0 (as SBT.release would do)
-    // This should free the NEW owner's block 0 if corruption exists.
-    size_t free_before = alloc.get_num_free_blocks();
-    bool threw = false;
-    try { alloc.free_block(0); } catch (...) { threw = true; }
-    size_t free_after = alloc.get_num_free_blocks();
-    std::cerr << "  H1 stale free_block(0): threw=" << threw
-              << " free_before=" << free_before << " free_after=" << free_after
-              << " cpu_free=" << alloc.get_num_free_cpu_blocks() << "\n";
-    // If not corrupted, block 0 is legitimately owned by new owner (ref1) so free is valid
-    // and decrements its ref to 0 -> moves to free list. That means stale mapping still exists
-    // separately - check cpu accounting.
-    // Key invariant: cpu_free + swapped == total_cpu
-    size_t cpu_free = alloc.get_num_free_cpu_blocks();
-    std::cerr << "  H1 cpu_free after stale free=" << cpu_free << " (expected 1 since stale map cleaned up)\n";
-    // With fix, stale map entry for gpu 0 is cleaned up on reuse, cpu block returned to free pool
-    CHECK_EQ(cpu_free, static_cast<size_t>(1));
+// Replaces test_h1_controlled_stale_release, which asserted that reissuing the
+// GPU id frees the host slot. That lost data: the slot belongs to whoever holds
+// the cpu_block_id until swap_in or release_swapped_block.
+void test_h1_host_slot_survives_gpu_id_reuse() {
+    PageAllocator alloc(1, 4, 4, 2);
+    const size_t block_bytes = alloc.get_host_pool_bytes() / 2;
+
+    int a = alloc.allocate_block();
+    int cpu_a = alloc.swap_out(a);
+    std::memset(reinterpret_cast<void*>(alloc.get_host_ptr(cpu_a)), 0xAA, block_bytes);
+
+    int b = alloc.allocate_block();
+    CHECK_EQ(b, a); // same GPU id, new owner
+    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(1));
+    CHECK_THROWS_AS(alloc.get_cpu_block_id(b), std::runtime_error); // B is not swapped out
+
+    int cpu_b = alloc.swap_out(b);
+    CHECK(cpu_b != cpu_a);
+    std::memset(reinterpret_cast<void*>(alloc.get_host_ptr(cpu_b)), 0xBB, block_bytes);
+    CHECK_EQ(alloc.get_cpu_block_id(b), cpu_b);
+
+    const auto* a_bytes = reinterpret_cast<const uint8_t*>(alloc.get_host_ptr(cpu_a));
+    CHECK(a_bytes != nullptr && a_bytes[0] == 0xAA && a_bytes[block_bytes - 1] == 0xAA);
+
+    int a_back = alloc.swap_in(cpu_a);
+    alloc.free_block(a_back);
+    CHECK_NOTHROW(alloc.release_swapped_block(cpu_b));
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(1));
+    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(2));
 }
 
 void test_h1_cpu_pool_accounting() {
     PageAllocator alloc(2, 4, 4, 1);
-    int a = alloc.allocate_block(); // 0
-    alloc.swap_out(a);
-    int b = alloc.allocate_block(); // 1
-    int c = alloc.allocate_block(); // 0
-    (void)b; (void)c;
-    // At this point: gpu 0 is live (new owner), gpu 1 live, stale swap map cleaned up
-    // cpu_free should be 1 (cpu block returned to free pool)
-    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(1));
-    // Try to make system consistent: release new owners
-    try { alloc.free_block(0); } catch (...) {}
-    try { alloc.free_block(1); } catch (...) {}
-    // Now gpu blocks may be free, but cpu accounting?
-    std::cerr << "  H1 final: gpu_free=" << alloc.get_num_free_blocks()
-              << " cpu_free=" << alloc.get_num_free_cpu_blocks() << "\n";
-    // Desired end state: gpu_free==2, cpu_free==1
+    int cpu = alloc.swap_out(alloc.allocate_block());
+    auto reissued = alloc.allocate_blocks(2); // includes the swapped-out id
+    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(0)); // slot still owned
+    for (int id : reissued) alloc.free_block(id);
     CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(2));
+    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(0));
+
+    // An aborted sequence discards its slot explicitly, exactly once.
+    CHECK_NOTHROW(alloc.release_swapped_block(cpu));
     CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(1));
+    CHECK_THROWS_AS(alloc.release_swapped_block(cpu), std::runtime_error);
+}
+
+// ---- B2: SequenceBlockTable release/destructor ----
+void test_b2_destructor_does_not_throw() {
+#if defined(__unix__)
+    pid_t pid = fork();
+    if (pid == 0) {
+        PageAllocator alloc(2, 4, 4, 0);
+        {
+            SequenceBlockTable table(alloc);
+            table.append_token();
+            alloc.free_block(0); // freed behind the table's back
+        }
+        _exit(0);
+    }
+    int status = 0;
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+#endif
+}
+
+void test_b2_release_reports_error_after_freeing_everything() {
+    PageAllocator alloc(3, 1, 4, 0);
+    SequenceBlockTable table(alloc);
+    for (int i = 0; i < 3; ++i) table.append_token(); // owns 0,1,2
+    alloc.free_block(1);
+
+    CHECK_THROWS_AS(table.release(), std::runtime_error);
+    CHECK(table.get_physical_blocks().empty());
+    CHECK_EQ(table.get_tokens_count(), static_cast<size_t>(0));
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(3));
+    CHECK_NOTHROW(table.release());
+}
+
+void test_b2_table_rejects_unallocated_blocks() {
+    PageAllocator alloc(2, 4, 4, 0);
+    SequenceBlockTable table(alloc);
+    CHECK_THROWS_AS(table.append_block(0), std::runtime_error);
+    CHECK(table.get_physical_blocks().empty());
+
+    int a = alloc.allocate_block();
+    table.append_block(a);
+    CHECK_THROWS_AS(table.replace_block(a, 1), std::runtime_error);
+    CHECK(table.get_physical_blocks() == std::vector<int>({a}));
+    table.release();
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(2));
+}
+
+// ---- B3: a table must not free a block that was reissued to someone else ----
+void test_b3_stale_table_release_after_swap() {
+    PageAllocator alloc(1, 4, 4, 1);
+    SequenceBlockTable table(alloc);
+    table.append_token();
+    int cpu = alloc.swap_out(0);
+    int other = alloc.allocate_block();
+    CHECK_EQ(other, 0);
+
+    CHECK_NOTHROW(table.release());
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(0));
+    CHECK_NOTHROW(alloc.free_block(other)); // still owned by its new owner
+    CHECK_NOTHROW(alloc.release_swapped_block(cpu));
+}
+
+void test_b3_stale_table_release_after_free() {
+    PageAllocator alloc(1, 4, 4, 0);
+    SequenceBlockTable table(alloc);
+    table.append_token();
+    alloc.free_block(0);
+    int other = alloc.allocate_block();
+
+    CHECK_NOTHROW(table.release());
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(0));
+    CHECK_NOTHROW(alloc.free_block(other));
+}
+
+// Same outcome whether or not the id was reissued: the table never owns the slot.
+void test_b3_table_release_leaves_host_slot() {
+    PageAllocator alloc(2, 4, 4, 1);
+    SequenceBlockTable table(alloc);
+    table.append_token();
+    int cpu = alloc.swap_out(0);
+    CHECK_NOTHROW(table.release());
+    CHECK(alloc.get_host_ptr(cpu) != 0);
+    CHECK_NOTHROW(alloc.release_swapped_block(cpu));
+
+    // Swap round trip with the table updated through replace_block.
+    table.append_token();
+    int old_id = table.get_physical_blocks()[0];
+    int new_id = alloc.swap_in(alloc.swap_out(old_id));
+    table.replace_block(old_id, new_id);
+    CHECK_NOTHROW(table.release());
+    CHECK_EQ(alloc.get_num_free_blocks(), static_cast<size_t>(2));
 }
 
 void test_h2_free_block_releases_swapped_cpu() {
@@ -699,48 +785,27 @@ void test_m8_swap_in_cpu_state_consistency() {
     }
 }
 
-// ---- Step 3: kill M11 (free_block ignores ref_count in the swapped path) ----
-// Contract: free_block on a *live* block that still carries a swap entry only
-// decrements ref_count; it must not release the CPU block or leave the GPU block
-// allocated. The live+swapped state is forced by pool exhaustion (swap_in pops a
-// swapped-out block from the free queue while a different CPU block is swapped in).
+// ---- Step 3: a live block never carries a swap entry ----
+// swap_in may hand out an id that another owner swapped out of. The id is then
+// live, so get_cpu_block_id must throw and freeing it must not touch the slot.
 void test_m11_free_block_live_vs_swapped() {
-    PageAllocator alloc(4, 4, 4, 2);
+    PageAllocator alloc(2, 4, 4, 2);
     int a = alloc.allocate_block();  // 0
     int b = alloc.allocate_block();  // 1
     int cpu_a = alloc.swap_out(a);
     int cpu_b = alloc.swap_out(b);
     CHECK(cpu_a != cpu_b);
 
-    // swap_in pops a never-allocated block from the free queue; consume it.
-    int live_a = alloc.swap_in(cpu_b);
-    int c = alloc.allocate_block();
-    (void)c;
-    alloc.swap_out(live_a);
+    int live = alloc.swap_in(cpu_b);
+    CHECK_EQ(live, a); // B now lives in the id A was swapped out of
+    CHECK_THROWS_AS(alloc.get_cpu_block_id(live), std::runtime_error);
 
-    // The free-queue front is now a swapped-out block; swapping in a *different*
-    // CPU block makes it live while its stale map entry survives.
-    int live_swapped = alloc.swap_in(cpu_b);
-
-    // Precondition: the block is live AND still has a swap entry.
-    bool has_entry = true;
-    try {
-        (void)alloc.get_cpu_block_id(live_swapped);
-    } catch (...) {
-        has_entry = false;
-    }
-    CHECK(has_entry);
-
-    const size_t free_gpu_before = alloc.get_num_free_blocks();
-    const size_t free_cpu_before = alloc.get_num_free_cpu_blocks();
-
-    alloc.free_block(live_swapped);
-
-    // Only ref_count drops: CPU pool unchanged, GPU block returned to the pool.
-    CHECK_EQ(alloc.get_num_free_cpu_blocks(), free_cpu_before);
-    CHECK_EQ(alloc.get_num_free_blocks(), free_gpu_before + 1);
-    // ref_count reached 0, so the block can no longer be shared.
-    CHECK_THROWS_AS(alloc.share_block(live_swapped), std::runtime_error);
+    alloc.free_block(live);
+    CHECK_THROWS_AS(alloc.share_block(live), std::runtime_error);
+    // A double free of that id must not release A's slot.
+    CHECK_THROWS_AS(alloc.free_block(live), std::runtime_error);
+    CHECK(alloc.get_host_ptr(cpu_a) != 0);
+    CHECK_EQ(alloc.get_num_free_cpu_blocks(), static_cast<size_t>(1));
 }
 
 } // namespace
@@ -748,7 +813,7 @@ void test_m11_free_block_live_vs_swapped() {
 int main() {
     std::vector<TestCase> tests = {
         {"h1_swap_out_id_reuse", test_h1_swap_out_id_reuse},
-        {"h1_controlled_stale_release", test_h1_controlled_stale_release},
+        {"h1_host_slot_survives_gpu_id_reuse", test_h1_host_slot_survives_gpu_id_reuse},
         {"h1_cpu_pool_accounting", test_h1_cpu_pool_accounting},
         {"h2_free_block_releases_swapped_cpu", test_h2_free_block_releases_swapped_cpu},
         {"h3_get_device_ptr_offset", test_h3_get_device_ptr_offset},
@@ -773,6 +838,12 @@ int main() {
         {"m7_get_host_ptr_per_block", test_m7_get_host_ptr_per_block},
         {"m8_swap_in_cpu_state_consistency", test_m8_swap_in_cpu_state_consistency},
         {"m11_free_block_live_vs_swapped", test_m11_free_block_live_vs_swapped},
+        {"b2_destructor_does_not_throw", test_b2_destructor_does_not_throw},
+        {"b2_release_reports_error_after_freeing_everything", test_b2_release_reports_error_after_freeing_everything},
+        {"b2_table_rejects_unallocated_blocks", test_b2_table_rejects_unallocated_blocks},
+        {"b3_stale_table_release_after_swap", test_b3_stale_table_release_after_swap},
+        {"b3_stale_table_release_after_free", test_b3_stale_table_release_after_free},
+        {"b3_table_release_leaves_host_slot", test_b3_table_release_leaves_host_slot},
     };
 
     for (const auto& t : tests) run_test(t);

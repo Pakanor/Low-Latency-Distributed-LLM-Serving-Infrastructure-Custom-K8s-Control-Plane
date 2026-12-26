@@ -38,10 +38,27 @@ inline std::unique_ptr<MemoryBackend> make_default_memory_backend() {
 struct Block {
     int id;
     int ref_count{0};
+    // Changes whenever ownership of the id moves: when it is issued and when its
+    // content is swapped out. Lets a holder tell its block from a reissued id.
+    uint64_t generation{0};
 };
 
 enum class CpuBlockState { FREE, USED };
 
+// Swap contract:
+//  - swap_out(gpu_id) returns a cpu_block_id. That id is the only handle to the
+//    host slot; the slot stays reserved until swap_in(cpu_block_id) or
+//    release_swapped_block(cpu_block_id), even if the GPU id is reissued. An
+//    aborted sequence must call release_swapped_block or the slot leaks.
+//  - The allocator moves ids, not bytes. swap_out puts the GPU id back in the free
+//    list before the caller has copied it, and swap_in does the same with the host
+//    slot. The caller must finish the copy before anyone else can allocate or swap,
+//    i.e. hold its own lock around "swap + copy". For swap_in, also take
+//    get_host_ptr(cpu_block_id) beforehand: it returns 0 once the slot is free.
+//
+// Raw ids carry no owner: share_block/free_block/swap_out on an id that was freed
+// and reissued act on the new owner's block. SequenceBlockTable is protected by
+// block generations; direct callers are not.
 class PageAllocator {
 public:
     PageAllocator(size_t total_blocks, size_t tokens_per_block, size_t bytes_per_token,
@@ -64,27 +81,36 @@ public:
         }
         size_t block_size_bytes = tokens_per_block_ * bytes_per_token_;
 
-        if (total_cpu_blocks_ > 0) {
-            if (total_cpu_blocks_ > std::numeric_limits<size_t>::max() / block_size_bytes) {
-                throw std::overflow_error("total_cpu_blocks * block_size_bytes overflows size_t");
-            }
-            size_t total_ram_bytes = total_cpu_blocks_ * block_size_bytes;
-            base_host_ptr_ = static_cast<uint8_t*>(backend_->allocate_host_block(total_ram_bytes));
-            if (!base_host_ptr_) {
-                throw std::bad_alloc();
-            }
+        constexpr size_t max_ids = static_cast<size_t>(std::numeric_limits<int>::max());
+        if (total_blocks_ > max_ids || total_cpu_blocks_ > max_ids) {
+            throw std::overflow_error("total_blocks and total_cpu_blocks must fit in int block ids");
+        }
+        if (total_cpu_blocks_ > std::numeric_limits<size_t>::max() / block_size_bytes) {
+            throw std::overflow_error("total_cpu_blocks * block_size_bytes overflows size_t");
         }
 
         for (size_t i = 0; i < total_blocks_; ++i) {
             free_blocks_.push(static_cast<int>(i));
-            blocks_.push_back(Block{static_cast<int>(i), 0});
+            blocks_.push_back(Block{static_cast<int>(i), 0, 0});
         }
 
         cpu_block_ptrs_.resize(total_cpu_blocks_);
         cpu_block_states_.resize(total_cpu_blocks_, CpuBlockState::FREE);
         for (size_t i = 0; i < total_cpu_blocks_; ++i) {
             cpu_free_blocks_.push_back(static_cast<int>(i));
-            cpu_block_ptrs_[i] = base_host_ptr_ + (i * block_size_bytes);
+        }
+
+        // Last, so that nothing can throw while the host pool is held: the
+        // destructor does not run for a half-constructed object.
+        if (total_cpu_blocks_ > 0) {
+            size_t total_ram_bytes = total_cpu_blocks_ * block_size_bytes;
+            base_host_ptr_ = static_cast<uint8_t*>(backend_->allocate_host_block(total_ram_bytes));
+            if (!base_host_ptr_) {
+                throw std::bad_alloc();
+            }
+            for (size_t i = 0; i < total_cpu_blocks_; ++i) {
+                cpu_block_ptrs_[i] = base_host_ptr_ + (i * block_size_bytes);
+            }
         }
     }
 
@@ -102,11 +128,7 @@ public:
         if (free_blocks_.empty()) {
             throw std::runtime_error("Out of Memory: No free VRAM pages available in KV-Cache pool!");
         }
-        int block_id = free_blocks_.front();
-        free_blocks_.pop();
-        cleanup_stale_cpu_mapping(block_id);
-        blocks_[block_id].ref_count = 1;
-        return block_id;
+        return issue_free_block();
     }
 
     std::vector<int> allocate_blocks(size_t count) {
@@ -117,26 +139,15 @@ public:
         std::vector<int> allocated;
         allocated.reserve(count);
         for (size_t i = 0; i < count; ++i) {
-            int block_id = free_blocks_.front();
-            free_blocks_.pop();
-            cleanup_stale_cpu_mapping(block_id);
-            blocks_[block_id].ref_count = 1;
-            allocated.push_back(block_id);
+            allocated.push_back(issue_free_block());
         }
         return allocated;
     }
 
+    // Forgets which host slot a GPU id was swapped to. The slot itself stays
+    // reserved for the holder of its cpu_block_id. Not locked: internal use only.
     void cleanup_stale_cpu_mapping(int gpu_block_id) {
-        auto it = gpu_to_cpu_map_.find(gpu_block_id);
-        if (it != gpu_to_cpu_map_.end()) {
-            int cpu_block_id = it->second;
-            if (static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&
-                cpu_block_states_[cpu_block_id] == CpuBlockState::USED) {
-                cpu_block_states_[cpu_block_id] = CpuBlockState::FREE;
-                cpu_free_blocks_.push_back(cpu_block_id);
-            }
-            gpu_to_cpu_map_.erase(it);
-        }
+        gpu_to_cpu_map_.erase(gpu_block_id);
     }
 
     void share_block(int block_id) {
@@ -148,32 +159,35 @@ public:
         blocks_[block_id].ref_count++;
     }
 
+    // Drops one reference. On an id that was swapped out and not reissued yet, it
+    // discards the host slot instead; prefer release_swapped_block for that, since
+    // it does not depend on whether the id has been reissued.
     void free_block(int block_id) {
         std::lock_guard<std::mutex> lock(mutex_);
         validate_block_id(block_id);
+        free_block_locked(block_id);
+    }
 
-      
-        auto it = gpu_to_cpu_map_.find(block_id);
-        if (it != gpu_to_cpu_map_.end()) {
-            int cpu_block_id = it->second;
-            if (blocks_[block_id].ref_count == 0 &&
-                static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&
-                cpu_block_states_[cpu_block_id] == CpuBlockState::USED) {
-                cpu_block_states_[cpu_block_id] = CpuBlockState::FREE;
-                cpu_free_blocks_.push_back(cpu_block_id);
-                gpu_to_cpu_map_.erase(it);
-                return;
-            }
-        }
-
+    // Generation of a live block, for free_block_if_current.
+    uint64_t get_block_generation(int block_id) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate_block_id(block_id);
         if (blocks_[block_id].ref_count <= 0) {
-            throw std::runtime_error("Double-free or free on unallocated block detected: ID " + std::to_string(block_id));
+            throw std::runtime_error("Block " + std::to_string(block_id) + " is not allocated");
         }
+        return blocks_[block_id].generation;
+    }
 
-        blocks_[block_id].ref_count--;
-        if (blocks_[block_id].ref_count == 0) {
-            free_blocks_.push(block_id);
+    // Drops one reference only if the id still names the block the caller saw.
+    // Returns false if it has since been swapped out or reissued.
+    bool free_block_if_current(int block_id, uint64_t generation) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate_block_id(block_id);
+        if (blocks_[block_id].generation != generation) {
+            return false;
         }
+        free_block_locked(block_id);
+        return true;
     }
 
     int swap_out(int gpu_block_id) {
@@ -197,6 +211,7 @@ public:
         cpu_block_states_[cpu_block_id] = CpuBlockState::USED;
 
         blocks_[gpu_block_id].ref_count = 0;
+        ++blocks_[gpu_block_id].generation;
         free_blocks_.push(gpu_block_id);
 
         gpu_to_cpu_map_[gpu_block_id] = cpu_block_id;
@@ -222,9 +237,7 @@ public:
             throw std::runtime_error("OOM: No free VRAM blocks available to swap in");
         }
 
-        int new_vram_block = free_blocks_.front();
-        free_blocks_.pop();
-        blocks_[new_vram_block].ref_count = 1;
+        int new_vram_block = issue_free_block();
 
         cpu_block_states_[cpu_block_id] = CpuBlockState::FREE;
         cpu_free_blocks_.push_back(cpu_block_id);
@@ -240,6 +253,9 @@ public:
         return new_vram_block;
     }
 
+    // Host slot of a GPU id that was swapped out and not reissued yet. Once the id
+    // is reissued it names another block, so this throws; keep the cpu_block_id
+    // returned by swap_out instead of looking it up later.
     int get_cpu_block_id(int gpu_block_id) const {
         std::lock_guard<std::mutex> lock(mutex_);
         validate_block_id(gpu_block_id);
@@ -250,6 +266,7 @@ public:
         return it->second;
     }
 
+    // Discards swapped-out content without swapping it back in.
     void release_swapped_block(int cpu_block_id) {
         std::lock_guard<std::mutex> lock(mutex_);
 
@@ -325,7 +342,7 @@ public:
            << " free_blocks=" << free_blocks_.size()
            << " cpu_free=" << cpu_free_blocks_.size()
            << " cpu_total=" << total_cpu_blocks_
-           << " swapped=" << gpu_to_cpu_map_.size()
+           << " swapped=" << (total_cpu_blocks_ - cpu_free_blocks_.size())
            << " ref_counts>0={";
         bool first = true;
         for (size_t i = 0; i < blocks_.size(); ++i) {
@@ -356,6 +373,40 @@ private:
         }
     }
 
+    // The two helpers below expect mutex_ to be held.
+    int issue_free_block() {
+        int block_id = free_blocks_.front();
+        free_blocks_.pop();
+        ++blocks_[block_id].generation;
+        cleanup_stale_cpu_mapping(block_id);
+        blocks_[block_id].ref_count = 1;
+        return block_id;
+    }
+
+    void free_block_locked(int block_id) {
+        auto it = gpu_to_cpu_map_.find(block_id);
+        if (it != gpu_to_cpu_map_.end()) {
+            int cpu_block_id = it->second;
+            if (blocks_[block_id].ref_count == 0 &&
+                static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&
+                cpu_block_states_[cpu_block_id] == CpuBlockState::USED) {
+                cpu_block_states_[cpu_block_id] = CpuBlockState::FREE;
+                cpu_free_blocks_.push_back(cpu_block_id);
+                gpu_to_cpu_map_.erase(it);
+                return;
+            }
+        }
+
+        if (blocks_[block_id].ref_count <= 0) {
+            throw std::runtime_error("Double-free or free on unallocated block detected: ID " + std::to_string(block_id));
+        }
+
+        blocks_[block_id].ref_count--;
+        if (blocks_[block_id].ref_count == 0) {
+            free_blocks_.push(block_id);
+        }
+    }
+
     size_t total_blocks_;
     size_t tokens_per_block_;
     size_t bytes_per_token_;
@@ -373,6 +424,8 @@ private:
     mutable std::mutex mutex_;
 };
 
+// Not thread-safe: callers must serialise access to one table. The Python bindings
+// do so by keeping the GIL.
 class SequenceBlockTable {
 public:
     explicit SequenceBlockTable(PageAllocator& allocator)
@@ -385,18 +438,20 @@ public:
         : allocator_(other.allocator_),
           block_size_(other.block_size_),
           tokens_count_(other.tokens_count_),
-          physical_blocks_(std::move(other.physical_blocks_)) {
+          physical_blocks_(std::move(other.physical_blocks_)),
+          generations_(std::move(other.generations_)) {
         other.allocator_ = nullptr;
         other.tokens_count_ = 0;
     }
 
     SequenceBlockTable& operator=(SequenceBlockTable&& other) noexcept {
         if (this != &other) {
-            release_internal();
+            drop_blocks();
             allocator_ = other.allocator_;
             block_size_ = other.block_size_;
             tokens_count_ = other.tokens_count_;
             physical_blocks_ = std::move(other.physical_blocks_);
+            generations_ = std::move(other.generations_);
             other.allocator_ = nullptr;
             other.tokens_count_ = 0;
         }
@@ -404,37 +459,48 @@ public:
     }
 
     ~SequenceBlockTable() {
-        release_internal();
+        drop_blocks();
     }
 
+    // Takes over one reference to an allocated block.
     void append_block(int block_id) {
         check_not_moved();
-        validate_block_id(block_id);
-        physical_blocks_.push_back(block_id);
+        uint64_t generation = allocator_->get_block_generation(block_id);
+        reserve_one();
+        push_block(block_id, generation);
     }
 
     void replace_block(int old_block_id, int new_block_id) {
         check_not_moved();
-        validate_block_id(new_block_id);
+        uint64_t generation = allocator_->get_block_generation(new_block_id);
         auto it = std::find(physical_blocks_.begin(), physical_blocks_.end(), old_block_id);
         if (it == physical_blocks_.end()) {
             throw std::runtime_error("Block ID " + std::to_string(old_block_id) + " not found in block table");
         }
         *it = new_block_id;
+        generations_[it - physical_blocks_.begin()] = generation;
     }
 
     void append_token() {
         check_not_moved();
         if (tokens_count_ % block_size_ == 0) {
-            physical_blocks_.reserve(physical_blocks_.size() + 1);
+            reserve_one();
             int new_block = allocator_->allocate_block();
-            physical_blocks_.push_back(new_block);
+            push_block(new_block, allocator_->get_block_generation(new_block));
         }
         tokens_count_++;
     }
 
+    // Frees every block the table still owns and empties it. Blocks that were
+    // swapped out or reissued since are skipped; a swapped-out host slot belongs to
+    // the holder of its cpu_block_id. Throws only after the table is empty, if some
+    // block had already been freed by someone else.
     void release() {
-        release_internal();
+        int failed_block = drop_blocks();
+        if (failed_block >= 0) {
+            throw std::runtime_error("Double-free or free on unallocated block detected: ID " +
+                                     std::to_string(failed_block));
+        }
     }
 
     const std::vector<int>& get_physical_blocks() const {
@@ -452,26 +518,42 @@ private:
         }
     }
 
-    void validate_block_id(int block_id) const {
-        if (block_id < 0 || static_cast<size_t>(block_id) >= allocator_->get_total_blocks()) {
-            throw std::out_of_range("Block ID out of range: " + std::to_string(block_id));
-        }
+    // Makes room up front so push_block cannot throw. Doubles the capacity:
+    // reserve(size + 1) would reallocate on every new block.
+    void reserve_one() {
+        const size_t size = physical_blocks_.size();
+        if (size == physical_blocks_.capacity()) physical_blocks_.reserve(size ? size * 2 : 8);
+        if (size == generations_.capacity()) generations_.reserve(size ? size * 2 : 8);
     }
 
-    void release_internal() {
+    void push_block(int block_id, uint64_t generation) noexcept {
+        physical_blocks_.push_back(block_id);
+        generations_.push_back(generation);
+    }
+
+    // Empties the table. Returns the first block that could not be freed, or -1.
+    int drop_blocks() noexcept {
+        int failed_block = -1;
         if (allocator_ != nullptr) {
-            for (int block_id : physical_blocks_) {
-                allocator_->free_block(block_id);
+            for (size_t i = 0; i < physical_blocks_.size(); ++i) {
+                try {
+                    allocator_->free_block_if_current(physical_blocks_[i], generations_[i]);
+                } catch (const std::exception&) {
+                    if (failed_block < 0) failed_block = physical_blocks_[i];
+                }
             }
             physical_blocks_.clear();
+            generations_.clear();
             tokens_count_ = 0;
         }
+        return failed_block;
     }
 
     PageAllocator* allocator_{nullptr};
     size_t block_size_;
     size_t tokens_count_{0};
     std::vector<int> physical_blocks_;
+    std::vector<uint64_t> generations_;  // parallel to physical_blocks_
 };
 
 } 

@@ -7,8 +7,8 @@
 # all tests still pass.
 #
 # Usage:
-#   tools/mutate.sh                 # run the default mutant set (M1,M2,M5,M7,M8,M11)
-#   tools/mutate.sh M7 M8 M11       # run specific mutants
+#   tools/mutate.sh                 # run the default mutant set (M1,M2,M5,M7,M8)
+#   tools/mutate.sh M7 M8           # run specific mutants
 #   tools/mutate.sh --list          # list available mutants
 #   PA_MUT_KEEP=1 tools/mutate.sh   # keep the /tmp work dir for inspection
 #
@@ -37,7 +37,7 @@ fi
 # Mutants to run (default set). Each entry: NAME
 MUTANTS=("$@")
 if [[ ${#MUTANTS[@]} -eq 0 ]]; then
-    MUTANTS=(M1 M2 M5 M7 M8 M11)
+    MUTANTS=(M1 M2 M5 M7 M8)
 fi
 
 rm -rf "${WORK}"
@@ -99,6 +99,7 @@ MUTANTS = {
            "\n"
            "        // Find and remove the reverse mapping\n"),
     # M11: free_block's swapped path drops the ref_count == 0 guard
+    # (equivalent since live blocks never keep a swap entry, so not in the default set)
     "M11": ("            if (blocks_[block_id].ref_count == 0 &&\n"
             "                static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&\n",
             "            if (static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&\n"),

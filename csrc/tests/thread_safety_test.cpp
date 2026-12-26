@@ -1,7 +1,7 @@
 // Thread-safety smoke test for PageAllocator + SequenceBlockTable.
 //
 // Runs N worker threads hammering a shared allocator with concurrent
-// allocate/free operations. Each thread tracks its own held blocks and
+// allocate/free/swap operations. Each thread tracks its own held blocks and
 // drains them on exit, so the final state is deterministic regardless
 // of scheduling.
 //
@@ -25,6 +25,7 @@
 #include <thread>
 #include <vector>
 #include <cassert>
+#include <cstring>
 #include "../include/page_allocator.hpp"
 
 using namespace llm_infra;
@@ -33,12 +34,14 @@ static constexpr int kTotalBlocks = 64;
 static constexpr int kCpuBlocks = 16;
 static constexpr int kBlockSize = 8;
 static constexpr int kThreads = 4;
+static constexpr size_t kSlotBytes = kBlockSize * 4;
 
 struct ThreadState {
     std::atomic<bool> stop{false};
     std::atomic<long> allocs{0};
     std::atomic<long> frees{0};
     std::atomic<long> ooms{0};
+    std::atomic<long> corrupted{0};
 };
 
 int main() {
@@ -51,6 +54,7 @@ int main() {
             std::mt19937 rng(1000 + t);
             auto& st = states[t];
             std::vector<int> held;
+            std::vector<int> swapped;  // cpu_block_ids owned by this thread
             while (!st.stop.load(std::memory_order_relaxed)) {
                 int r = rng() % 100;
                 if (r < 50) {
@@ -59,6 +63,28 @@ int main() {
                         int bid = alloc.allocate_block();
                         held.push_back(bid);
                         st.allocs.fetch_add(1);
+                    } catch (const std::exception&) {
+                        st.ooms.fetch_add(1);
+                    }
+                } else if (r < 60 && !held.empty()) {
+                    // swap out, tagging the host slot with this thread's id
+                    try {
+                        int cpu = alloc.swap_out(held.back());
+                        held.pop_back();
+                        std::memset(reinterpret_cast<void*>(alloc.get_host_ptr(cpu)), t + 1, kSlotBytes);
+                        swapped.push_back(cpu);
+                    } catch (const std::exception&) {
+                        st.ooms.fetch_add(1);
+                    }
+                } else if (r < 70 && !swapped.empty()) {
+                    // the slot must still hold our bytes, however often GPU ids were reissued
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(alloc.get_host_ptr(swapped.back()));
+                    if (!bytes || bytes[0] != t + 1 || bytes[kSlotBytes - 1] != t + 1) {
+                        st.corrupted.fetch_add(1);
+                    }
+                    try {
+                        held.push_back(alloc.swap_in(swapped.back()));
+                        swapped.pop_back();
                     } catch (const std::exception&) {
                         st.ooms.fetch_add(1);
                     }
@@ -82,6 +108,9 @@ int main() {
             for (int bid : held) {
                 try { alloc.free_block(bid); } catch (const std::exception&) {}
             }
+            for (int cpu : swapped) {
+                try { alloc.release_swapped_block(cpu); } catch (const std::exception&) {}
+            }
         });
     }
 
@@ -90,11 +119,12 @@ int main() {
     for (auto& st : states) st.stop.store(true);
     for (auto& w : workers) w.join();
 
-    long total_allocs = 0, total_frees = 0, total_ooms = 0;
+    long total_allocs = 0, total_frees = 0, total_ooms = 0, total_corrupted = 0;
     for (const auto& st : states) {
         total_allocs += st.allocs.load();
         total_frees += st.frees.load();
         total_ooms += st.ooms.load();
+        total_corrupted += st.corrupted.load();
     }
     std::cout << "thread_safety: allocs=" << total_allocs
               << " frees=" << total_frees
@@ -110,6 +140,7 @@ int main() {
               << " free_cpu=" << free_cpu << " total_cpu=" << total_cpu << "\n";
     alloc.dump_state(std::cerr);
 
+    assert(total_corrupted == 0 && "swapped data must survive GPU id reuse");
     assert(free_blocks == total && "all GPU blocks must be free after drain");
     assert(free_cpu == total_cpu && "all CPU blocks must be free after drain");
 

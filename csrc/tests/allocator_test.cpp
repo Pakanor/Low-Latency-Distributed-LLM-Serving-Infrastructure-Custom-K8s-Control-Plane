@@ -3,7 +3,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -11,6 +13,20 @@
 #include "../include/page_allocator.hpp"
 
 using namespace llm_infra;
+
+// Lets a test make every C++ allocation fail from a chosen point on.
+// noinline: otherwise GCC sees free() on memory from new and warns (-Werror).
+static bool g_fail_new = false;
+
+__attribute__((noinline)) void* operator new(std::size_t size) {
+    void* ptr = g_fail_new ? nullptr : std::malloc(size ? size : 1);
+    if (ptr == nullptr) {
+        throw std::bad_alloc();
+    }
+    return ptr;
+}
+__attribute__((noinline)) void operator delete(void* ptr) noexcept { std::free(ptr); }
+__attribute__((noinline)) void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 namespace {
 
@@ -196,6 +212,37 @@ void test_page_allocator_rejects_failed_host_allocation() {
     CHECK_THROWS_AS(
         (PageAllocator(1, 4, 4, 1, std::make_unique<FailingBackend>())),
         std::bad_alloc);
+}
+
+// Allocations fail as soon as the host pool exists, so a constructor that
+// allocates afterwards throws and must not leak the pool.
+class FailNewAfterHostBackend : public CountingBackend {
+public:
+    using CountingBackend::CountingBackend;
+    void* allocate_host_block(size_t block_size_bytes) override {
+        void* ptr = CountingBackend::allocate_host_block(block_size_bytes);
+        g_fail_new = true;
+        return ptr;
+    }
+};
+
+void test_constructor_does_not_leak_host_pool() {
+    BackendStats stats;
+    try {
+        PageAllocator alloc(1000, 4, 4, 2,
+                            std::make_unique<FailNewAfterHostBackend>(&stats));
+    } catch (const std::bad_alloc&) {
+    }
+    g_fail_new = false;
+    CHECK(stats.host_allocations == 1);
+    CHECK(stats.host_frees == 1);
+}
+
+// Without the check these allocate tens of GB; run under `ulimit -v` if changing it.
+void test_block_counts_must_fit_int_ids() {
+    const size_t too_many = static_cast<size_t>(std::numeric_limits<int>::max()) + 1;
+    CHECK_THROWS_AS((PageAllocator(too_many, 4, 4, 0)), std::overflow_error);
+    CHECK_THROWS_AS((PageAllocator(1, 1, 1, too_many)), std::overflow_error);
 }
 
 void test_page_allocator_non_zero_copy_backend_disables_device_ptr() {
@@ -400,6 +447,8 @@ int main() {
     test_page_allocator_geometry_and_default_backend();
     test_page_allocator_uses_injected_backend();
     test_page_allocator_rejects_failed_host_allocation();
+    test_constructor_does_not_leak_host_pool();
+    test_block_counts_must_fit_int_ids();
     test_page_allocator_non_zero_copy_backend_disables_device_ptr();
     test_allocation_refcounts_and_errors();
     test_swap_roundtrip_and_host_pointers();
