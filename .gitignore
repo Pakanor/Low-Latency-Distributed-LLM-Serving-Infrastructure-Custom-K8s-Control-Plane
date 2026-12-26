@@ -11,6 +11,7 @@ fragmentation_bench
 thread_safety_test
 allocator_test
 allocator_audit_test
+allocator_latency_bench
 *.o
 *.obj
 *.a
