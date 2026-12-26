@@ -2,6 +2,7 @@
 #define PAGE_ALLOCATOR_HPP
 
 #include <vector>
+#include <utility>
 #include <queue>
 #include <unordered_map>
 #include <algorithm>
@@ -129,6 +130,16 @@ public:
             throw std::runtime_error("Out of Memory: No free VRAM pages available in KV-Cache pool!");
         }
         return issue_free_block();
+    }
+
+    // allocate_block plus the block's generation, under one lock.
+    std::pair<int, uint64_t> allocate_block_with_generation() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (free_blocks_.empty()) {
+            throw std::runtime_error("Out of Memory: No free VRAM pages available in KV-Cache pool!");
+        }
+        int block_id = issue_free_block();
+        return {block_id, blocks_[block_id].generation};
     }
 
     std::vector<int> allocate_blocks(size_t count) {
@@ -485,8 +496,8 @@ public:
         check_not_moved();
         if (tokens_count_ % block_size_ == 0) {
             reserve_one();
-            int new_block = allocator_->allocate_block();
-            push_block(new_block, allocator_->get_block_generation(new_block));
+            auto [new_block, generation] = allocator_->allocate_block_with_generation();
+            push_block(new_block, generation);
         }
         tokens_count_++;
     }
