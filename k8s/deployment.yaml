@@ -5,7 +5,7 @@ metadata:
   labels:
     app: llm-engine
 spec:
-  replicas: 1
+  # No replicas field: the autoscaler owns it, and applying this file must not reset it.
   selector:
     matchLabels:
       app: llm-engine
@@ -14,10 +14,16 @@ spec:
       labels:
         app: llm-engine
     spec:
+      # preStop + LLM_SHUTDOWN_TIMEOUT must fit in here.
       terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
       containers:
       - name: engine
-        image: docker.io/library/llm-baseline:v1
+        image: llm-engine:dev
         imagePullPolicy: Never
         ports:
         - containerPort: 8000
@@ -28,18 +34,36 @@ spec:
           value: "cpu"
         - name: LLM_DTYPE
           value: "fp32"
+        - name: LLM_KV_BUDGET_MIB
+          value: "256"
+        - name: LLM_MAX_MODEL_LEN
+          value: "2048"
+        # Without this torch starts one thread per host core.
+        - name: LLM_NUM_THREADS
+          value: "2"
+        - name: LLM_SHUTDOWN_TIMEOUT
+          value: "22"
         - name: REQUEST_TIMEOUT_SECONDS
           value: "300"
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        lifecycle:
+          preStop:
+            # Keep serving until the Service has stopped sending requests here.
+            sleep:
+              seconds: 3
         resources:
           limits:
             cpu: "2"
-            memory: "3Gi"
+            memory: "2Gi"
           requests:
             cpu: "500m"
-            memory: "512Mi"
+            memory: "1Gi"
         volumeMounts:
         - name: hf-cache-storage
-          mountPath: /root/.cache/huggingface
+          mountPath: /hf-cache
         startupProbe:
           httpGet:
             path: /health
@@ -48,14 +72,16 @@ spec:
           failureThreshold: 60
         readinessProbe:
           httpGet:
-            path: /health
+            path: /ready
             port: 8000
-          periodSeconds: 10
+          periodSeconds: 5
+          timeoutSeconds: 5
         livenessProbe:
           httpGet:
             path: /health
             port: 8000
           periodSeconds: 20
+          timeoutSeconds: 5
           failureThreshold: 3
       volumes:
       - name: hf-cache-storage
