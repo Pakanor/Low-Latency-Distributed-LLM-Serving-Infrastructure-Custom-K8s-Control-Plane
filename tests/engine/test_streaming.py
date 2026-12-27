@@ -215,3 +215,41 @@ def test_closing_the_stream_releases_the_sequence(engine):
     _run(scenario, max_tokens=4)
     assert engine.sequence.abandon_requested
     assert server_module.sequence_events == {}
+
+
+
+def test_closing_an_unread_stream_releases_the_sequence(engine):
+    async def scenario(stream, request):
+        assert list(server_module.sequence_events) == [engine.sequence.seq_id]
+        server_module.step_event.clear()
+        await stream.aclose()
+        assert server_module.step_event.is_set()
+
+    _run(scenario, max_tokens=4)
+    assert engine.sequence.abandon_requested
+    assert server_module.sequence_events == {}
+
+
+@pytest.mark.parametrize("fails_on", ["http.response.start", "http.response.body"])
+def test_client_gone_while_the_response_is_sent(engine, fails_on):
+    """The body iterator may be dropped unread; the sequence must still be freed."""
+    async def main():
+        server_module.step_event = asyncio.Event()
+        response = await create_completion(CompletionRequest(prompt="Hi", max_tokens=4), _FakeRequest())
+        engine.step()
+
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == fails_on:
+                await asyncio.sleep(3600)
+
+        await response({"type": "http", "asgi": {}}, receive, send)
+        assert engine.sequence.abandon_requested
+        assert server_module.sequence_events == {}
+
+    try:
+        asyncio.run(asyncio.wait_for(main(), timeout=10))
+    finally:
+        server_module.step_event = None

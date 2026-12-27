@@ -44,6 +44,12 @@ def _build_engine():
     return engine, manager
 
 
+def _fill_pool(manager):
+    allocator = manager.get_allocator()
+    while allocator.get_num_free_blocks() > 0:
+        allocator.allocate_block()
+
+
 def test_async_sse_completion_endpoint():
     _build_engine()
     with TestClient(app) as test_client:
@@ -58,13 +64,7 @@ def test_async_sse_completion_endpoint():
 
 def test_completions_rejects_when_kv_full():
     engine, manager = _build_engine()
-    # Replace the scheduler's allocator with a 1-block pool that is already
-    # occupied, so is_full() returns True regardless of the real manager.
-    import llm_allocator_cpp
-
-    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16)
-    tiny.allocate_block()
-    engine.scheduler.allocator = tiny
+    _fill_pool(manager)
     assert engine.scheduler.is_full() is True
 
     with TestClient(app) as test_client:
@@ -78,11 +78,7 @@ def test_completions_rejects_when_kv_full():
 
 def test_generate_rejects_when_kv_full():
     engine, manager = _build_engine()
-    import llm_allocator_cpp
-
-    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16)
-    tiny.allocate_block()
-    engine.scheduler.allocator = tiny
+    _fill_pool(manager)
     assert engine.scheduler.is_full() is True
 
     with TestClient(app) as test_client:
