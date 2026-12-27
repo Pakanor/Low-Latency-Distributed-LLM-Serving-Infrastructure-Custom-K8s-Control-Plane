@@ -188,6 +188,20 @@ async def create_completion(request: CompletionRequest, raw: Request):
     sequence = _admit(prompt_tokens, request.max_tokens, request.temperature, request.top_p, request.seed)
     sequence_event = sequence_events[sequence.seq_id]
 
+    def token_payloads(start: int) -> List[str]:
+        # The engine thread appends a token before it marks the sequence
+        # finished, so read the flag first: if it is set, the slice is complete.
+        is_finished = sequence.is_finished()
+        new_tokens = sequence.output_token_ids[start:]
+        return [
+            json.dumps({
+                "text": tokenizer.decode([token_id], skip_special_tokens=True),
+                "token_id": token_id,
+                "finished": is_finished and index == len(new_tokens),
+            })
+            for index, token_id in enumerate(new_tokens, start=1)
+        ]
+
     async def token_generator() -> AsyncGenerator[str, None]:
         last_yielded_count = 0
         try:
@@ -210,19 +224,14 @@ async def create_completion(request: CompletionRequest, raw: Request):
                     yield json.dumps({"error": "timeout", "finished": True})
                     return
 
-                current_outputs = sequence.output_token_ids
-                if len(current_outputs) > last_yielded_count:
-                    new_tokens = current_outputs[last_yielded_count:]
-                    last_yielded_count = len(current_outputs)
-                    is_finished = sequence.is_finished()
+                payloads = token_payloads(last_yielded_count)
+                last_yielded_count += len(payloads)
+                for payload in payloads:
+                    yield payload
 
-                    for token_id in new_tokens:
-                        payload = {
-                            "text": tokenizer.decode([token_id], skip_special_tokens=True),
-                            "token_id": token_id,
-                            "finished": is_finished,
-                        }
-                        yield json.dumps(payload)
+            # Tokens produced while the client was slow to read.
+            for payload in token_payloads(last_yielded_count):
+                yield payload
         finally:
             sequence_events.pop(sequence.seq_id, None)
             if not sequence.is_finished():
