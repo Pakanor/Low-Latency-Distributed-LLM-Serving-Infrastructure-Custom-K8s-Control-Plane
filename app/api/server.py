@@ -12,6 +12,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from sse_starlette.sse import EventSourceResponse
 
+from app.api.detokenizer import IncrementalDetokenizer
 from app.config import DEFAULT_CONFIG, RuntimeConfig, configure_runtime
 from app.engine.llm_engine import LLMEngine
 from app.memory.strategies import resolve_device, resolve_dtype
@@ -201,6 +202,8 @@ async def create_completion(request: CompletionRequest, raw: Request):
     sequence = _admit(prompt_tokens, request.max_tokens, request.temperature, request.top_p, request.seed)
     sequence_event = sequence_events[sequence.seq_id]
 
+    detokenizer = IncrementalDetokenizer(tokenizer)
+
     def token_payloads(start: int) -> List[str]:
         # The engine thread appends a token before it marks the sequence
         # finished, so read the reason first: if it is set, the slice is complete.
@@ -209,7 +212,7 @@ async def create_completion(request: CompletionRequest, raw: Request):
         new_tokens = sequence.output_token_ids[start:]
         return [
             json.dumps({
-                "text": tokenizer.decode([token_id], skip_special_tokens=True),
+                "text": detokenizer.add(token_id),
                 "token_id": token_id,
                 "finished": is_finished and index == len(new_tokens),
             })
@@ -259,7 +262,7 @@ async def create_completion(request: CompletionRequest, raw: Request):
         if sequence.finish_reason == "timeout":
             yield json.dumps({"error": "timeout", "finished": True})
             return
-        yield json.dumps({"finished": True, "text": ""})
+        yield json.dumps({"finished": True, "text": detokenizer.flush()})
 
     return EventSourceResponse(token_generator())
 

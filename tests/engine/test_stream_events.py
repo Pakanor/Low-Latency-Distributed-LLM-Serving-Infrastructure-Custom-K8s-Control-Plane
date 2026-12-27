@@ -69,3 +69,17 @@ def test_last_token_is_marked_finished_on_success(monkeypatch):
     events = stream(monkeypatch, list(b"ab"))
     assert [e["finished"] for e in events] == [False, True, True]
     assert events[-1] == {"finished": True, "text": ""}
+
+
+@pytest.mark.parametrize("text", ["zażółć gęślą jaźń", "ok 🙂 ok", "plain"])
+def test_characters_split_across_tokens_stream_intact(monkeypatch, text):
+    tokens = list(text.encode())
+    events = stream(monkeypatch, tokens)
+    assert "".join(e["text"] for e in events) == text
+    assert [e["token_id"] for e in events[:-1]] == tokens
+    assert not any("\ufffd" in e["text"] for e in events)
+
+
+def test_incomplete_character_at_the_end_is_not_dropped(monkeypatch):
+    events = stream(monkeypatch, list(b"a\xc5"))
+    assert "".join(e["text"] for e in events) == "a\ufffd"
