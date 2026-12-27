@@ -456,7 +456,7 @@ def test_scheduler_preemption_hf_equivalence():
         device="cpu", total_cpu_blocks=1,
     )
     sch = Scheduler(
-        kv_cache_manager=mgr, max_batch_size=2, max_num_batched_tokens=128,
+        kv_cache_manager=mgr, max_batch_size=6, max_num_batched_tokens=128,
         block_size=2, allocator=mgr.get_allocator(), max_model_len=2048,
     )
     eng = LLMEngine(kv_cache_manager=mgr, scheduler=sch, model=model)
