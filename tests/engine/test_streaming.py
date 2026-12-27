@@ -42,7 +42,7 @@ class _FakeEngine:
         self.scheduler = _FakeScheduler()
         self.sequence = None
 
-    def add_request(self, prompt_token_ids, max_tokens, deadline=None):
+    def add_request(self, prompt_token_ids, max_tokens, deadline=None, **kwargs):
         self.sequence = Sequence(
             seq_id=1,
             prompt_token_ids=prompt_token_ids,

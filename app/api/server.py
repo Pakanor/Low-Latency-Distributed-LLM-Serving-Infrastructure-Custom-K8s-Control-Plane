@@ -203,8 +203,9 @@ async def create_completion(request: CompletionRequest, raw: Request):
 
     def token_payloads(start: int) -> List[str]:
         # The engine thread appends a token before it marks the sequence
-        # finished, so read the flag first: if it is set, the slice is complete.
-        is_finished = sequence.is_finished()
+        # finished, so read the reason first: if it is set, the slice is complete.
+        # A failed or timed-out request ends with an error event instead.
+        is_finished = sequence.finish_reason in ("stop", "length")
         new_tokens = sequence.output_token_ids[start:]
         return [
             json.dumps({
