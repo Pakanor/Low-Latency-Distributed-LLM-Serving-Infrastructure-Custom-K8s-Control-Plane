@@ -81,9 +81,13 @@ class LLMEngine:
             if self.scheduler is None:
                 return []
             freed: List[Sequence] = []
-            now = time.time()
+            now = time.monotonic()
             for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
-                if seq.abandon_requested or (seq.deadline is not None and now >= seq.deadline):
+                # Deadline first: a handler that times out also sets abandon_requested.
+                if seq.deadline is not None and now >= seq.deadline:
+                    self.scheduler.free_sequence(seq, reason="timeout")
+                    freed.append(seq)
+                elif seq.abandon_requested:
                     self.scheduler.free_sequence(seq)
                     freed.append(seq)
             return freed

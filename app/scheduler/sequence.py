@@ -42,6 +42,7 @@ class Sequence:
         self.max_tokens = max_tokens
         self.eos_token_id = eos_token_id
         self.block_table: Optional[llm_allocator_cpp.SequenceBlockTable] = None
+        # Compare only with time.monotonic(): this is not a wall-clock time.
         self.deadline = deadline
         self.temperature = temperature
         self.top_p = top_p

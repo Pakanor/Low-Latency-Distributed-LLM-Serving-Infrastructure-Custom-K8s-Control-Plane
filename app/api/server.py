@@ -64,6 +64,19 @@ def _admit(
     return sequence
 
 
+def _timed_out(sequence: Sequence) -> bool:
+    if sequence.is_finished():
+        return sequence.finish_reason == "timeout"
+    return sequence.deadline is not None and time.monotonic() >= sequence.deadline
+
+
+def _wait_seconds(sequence: Sequence) -> float:
+    """How long to wait for tokens before checking the client and deadline again."""
+    if sequence.deadline is None:
+        return 0.5
+    return min(0.5, max(0.0, sequence.deadline - time.monotonic()))
+
+
 def load_model(config: RuntimeConfig = DEFAULT_CONFIG) -> bool:
     global model, tokenizer, model_device
     try:
@@ -213,12 +226,13 @@ async def create_completion(request: CompletionRequest, raw: Request):
                     return
 
                 try:
-                    await asyncio.wait_for(sequence_event.wait(), timeout=0.5)
+                    await asyncio.wait_for(sequence_event.wait(), timeout=_wait_seconds(sequence))
                 except asyncio.TimeoutError:
-                    continue
+                    if not _timed_out(sequence):
+                        continue
                 sequence_event.clear()
 
-                if sequence.deadline is not None and time.monotonic() >= sequence.deadline:
+                if _timed_out(sequence):
                     sequence.abandon_requested = True
                     step_event.set()
                     yield json.dumps({"error": "timeout", "finished": True})
@@ -241,7 +255,9 @@ async def create_completion(request: CompletionRequest, raw: Request):
         if sequence.finish_reason == "error":
             yield json.dumps({"error": "generation_failed", "finished": True})
             return
-
+        if sequence.finish_reason == "timeout":
+            yield json.dumps({"error": "timeout", "finished": True})
+            return
         yield json.dumps({"finished": True, "text": ""})
 
     return EventSourceResponse(token_generator())
@@ -265,18 +281,21 @@ async def generate(req: GenerateRequest, raw: Request):
                 raise HTTPException(status_code=499, detail="Client disconnected")
 
             try:
-                await asyncio.wait_for(sequence_event.wait(), timeout=0.5)
+                await asyncio.wait_for(sequence_event.wait(), timeout=_wait_seconds(sequence))
             except asyncio.TimeoutError:
-                continue
+                if not _timed_out(sequence):
+                    continue
             sequence_event.clear()
 
-            if sequence.deadline is not None and time.monotonic() >= sequence.deadline:
+            if _timed_out(sequence):
                 sequence.abandon_requested = True
                 step_event.set()
                 raise HTTPException(status_code=504, detail="Request timed out")
 
         if sequence.finish_reason == "error":
             raise HTTPException(status_code=500, detail="Generation failed")
+        if sequence.finish_reason == "timeout":
+            raise HTTPException(status_code=504, detail="Request timed out")
 
         generated_tokens = sequence.output_token_ids
         text = tokenizer.decode(generated_tokens, skip_special_tokens=True)
