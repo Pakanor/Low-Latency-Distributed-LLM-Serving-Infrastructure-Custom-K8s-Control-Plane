@@ -150,9 +150,9 @@ class Scheduler:
             ignored_sequences=ignored,
         )
 
-    def free_sequence(self, seq: Sequence) -> None:
+    def free_sequence(self, seq: Sequence, reason: str = "abort") -> None:
         self._free_blocks(seq)
-        seq.status = SequenceStatus.FINISHED
+        seq.finish(reason)
         if seq in self.running:
             self.running.remove(seq)
         if seq in self.waiting:

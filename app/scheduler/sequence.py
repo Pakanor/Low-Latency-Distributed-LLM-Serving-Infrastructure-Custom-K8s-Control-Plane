@@ -35,6 +35,8 @@ class Sequence:
         self.block_table: Optional[llm_allocator_cpp.SequenceBlockTable] = None
         self.deadline = deadline
         self.abandon_requested: bool = False
+        # Why the sequence ended: "stop", "length", "timeout", "abort" or "error".
+        self.finish_reason: Optional[str] = None
 
     def get_len(self) -> int:
         return len(self.prompt_token_ids) + len(self.output_token_ids)
@@ -48,8 +50,16 @@ class Sequence:
 
     def append_token(self, token_id: int) -> None:
         self.output_token_ids.append(token_id)
-        if token_id == self.eos_token_id or len(self.output_token_ids) >= self.max_tokens:
-            self.status = SequenceStatus.FINISHED
+        if token_id == self.eos_token_id:
+            self.finish("stop")
+        elif len(self.output_token_ids) >= self.max_tokens:
+            self.finish("length")
+
+    def finish(self, reason: str) -> None:
+        """Mark the sequence finished; the first reason given is the one kept."""
+        if self.finish_reason is None:
+            self.finish_reason = reason
+        self.status = SequenceStatus.FINISHED
 
     def is_finished(self) -> bool:
         return self.status == SequenceStatus.FINISHED

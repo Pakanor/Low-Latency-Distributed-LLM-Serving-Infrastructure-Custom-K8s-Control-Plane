@@ -38,3 +38,22 @@ def test_sequence_abandon_flag_is_mutable():
     seq = Sequence(seq_id=4, prompt_token_ids=[1], max_tokens=5)
     seq.abandon_requested = True
     assert seq.abandon_requested is True
+
+def test_finish_reason_distinguishes_eos_from_length():
+    stopped = Sequence(seq_id=1, prompt_token_ids=[1], max_tokens=5, eos_token_id=7)
+    stopped.append_token(3)
+    assert stopped.finish_reason is None
+    stopped.append_token(7)
+    assert stopped.finish_reason == "stop"
+
+    full = Sequence(seq_id=2, prompt_token_ids=[1], max_tokens=1)
+    full.append_token(3)
+    assert full.finish_reason == "length"
+
+
+def test_first_finish_reason_is_kept():
+    seq = Sequence(seq_id=1, prompt_token_ids=[1], max_tokens=1)
+    seq.append_token(3)
+    seq.finish("abort")
+    assert seq.is_finished()
+    assert seq.finish_reason == "length"
