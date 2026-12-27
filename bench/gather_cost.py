@@ -7,10 +7,12 @@ przestawia _attn_implementation), rundy z losową kolejnością wariantów:
   hf          HF DynamicCache, batch=1. Uwaga: DynamicCache robi torch.cat całego
               K i V w każdej warstwie i kroku, więc to też jest kopia O(kontekst).
   paged       produkcyjna ścieżka LLMEngine.step() -> _paged_forward_group ->
-              paged_attention_forward -> gather_layer_keys/values (index_select).
-  paged_view  kontrola: ta sama ścieżka paged, ale gather zwraca widok puli
-              (możliwe, bo bloki są fizycznie kolejne). paged - paged_view
-              izoluje koszt kopii od różnic maski, flag SDPA i układu tensorów.
+              paged_attention_forward -> gather_layer_keys/values. Jedna sekwencja:
+              widok puli, gdy bloki są kolejne (sequential), inaczej kopia całych
+              bloków (shuffled).
+  token_copy  kontrola: ta sama ścieżka, ale KV zawsze kopiowane po tokenie
+              (index_select po slotach), jak przed optymalizacją.
+              token_copy - paged to zysk z tańszego odczytu.
 
 Dla każdej konfiguracji są dwa przebiegi tej samej generacji: "plain" (bez
 żadnych wrapperów, z niego pochodzą czasy) i "instrumented" (udziały + logity).
@@ -38,7 +40,7 @@ if str(ROOT) not in sys.path:
 
 DEFAULT_MODEL = "HuggingFaceTB/SmolLM-135M"
 MAX_MODEL_LEN = 2048
-VARIANTS = ("hf", "paged", "paged_view")
+VARIANTS = ("hf", "paged", "token_copy")
 MAIN_BLOCK_SIZE = 16
 POOL_FACTOR = 2  # shuffled: bloki sekwencji są rozrzucone po puli 2x większej
 
@@ -49,14 +51,6 @@ NEAR_TIE_MARGIN = 1e-4
 # Przebieg jest niewiarygodny, jeśli proces miał major faulty albo system
 # przerzucił w tym czasie co najmniej tyle stron swapu (256 stron = 1 MiB).
 SWAP_PAGES_LIMIT = 256
-GATHER_SHARE_LIMIT = 0.20
-
-GATHER_CANDIDATE = (
-    "index_select po blokach zamiast po tokenach w PagedKVCacheManager._gather_layer "
-    "(mniej, większych kopii; działa dla dowolnego układu bloków); dla bloków "
-    "fizycznie kolejnych widok bez kopii, którego efekt pokazuje paged_view. "
-    "Nie zaimplementowano: wymaga zgody autora."
-)
 
 
 # --------------------------------------------------------------------------
@@ -301,7 +295,7 @@ class PagedDriver:
         output_tokens: int,
         block_size: int,
         layout: str,
-        view: bool,
+        token_copy: bool,
         seed: int,
         batch: int = 1,
     ) -> None:
@@ -329,8 +323,11 @@ class PagedDriver:
             random.Random(seed).shuffle(blocks)
             for block in blocks:
                 allocator.free_block(block)
-        if view:
-            self._use_views()
+        if token_copy:
+            manager = self.manager
+            manager.build_gather_index = lambda seqs, counts: manager.build_slot_mapping(
+                seqs, [0] * len(seqs), counts
+            )
         self.scheduler = Scheduler(
             kv_cache_manager=self.manager,
             max_batch_size=batch,
@@ -340,20 +337,6 @@ class PagedDriver:
         self.engine = LLMEngine(self.manager, self.scheduler, model=model)
         self.seqs = [self.engine.add_request(prompt, max_tokens=max_tokens) for _ in range(batch)]
         self.last_logits = None
-
-    def _use_views(self) -> None:
-        manager = self.manager
-
-        def view_of(pool):
-            def gather(layer_idx, slots):
-                # Świeża pula FIFO: sekwencja zaczyna się w slocie 0 (sprawdza to finish()).
-                flat = pool[layer_idx].view(-1, manager.num_heads, manager.head_dim)
-                return flat.narrow(0, 0, slots.shape[0])
-
-            return gather
-
-        manager.gather_layer_keys = view_of(manager.key_cache)
-        manager.gather_layer_values = view_of(manager.value_cache)
 
     def instrument(self, tracer: Tracer) -> None:
         import app.engine.llm_engine as engine_module
@@ -406,7 +389,7 @@ def run_pass(model, prompt, case, params, instrumented: bool) -> dict[str, Any]:
     else:
         driver = PagedDriver(
             model, prompt, output_tokens, case["block_size"], case["layout"],
-            view=case["variant"] == "paged_view", seed=params["seed"], batch=case["batch"],
+            token_copy=case["variant"] == "token_copy", seed=params["seed"], batch=case["batch"],
         )
     tracer = Tracer()
     logits, step_s, parts, calls = [], [], [], {}
@@ -491,7 +474,7 @@ def profile_ops(model, case, params, prompt) -> dict[str, Any]:
         driver: Any = HFDriver(model, prompt)
     else:
         driver = PagedDriver(model, prompt, 4, case["block_size"], case["layout"],
-                             view=case["variant"] == "paged_view", seed=params["seed"])
+                             token_copy=case["variant"] == "token_copy", seed=params["seed"])
     seen: dict[str, Any] = {}
     original = torch.nn.functional.scaled_dot_product_attention
 
@@ -529,13 +512,11 @@ def worker_cases(variant: str, params: dict[str, Any]) -> list[dict[str, Any]]:
         base = {"variant": variant, "context": context, "batch": 1}
         if variant == "hf":
             cases.append({**base, "block_size": 0, "layout": "contiguous"})
-        elif variant == "paged_view":
-            cases.append({**base, "block_size": MAIN_BLOCK_SIZE, "layout": "sequential"})
         else:
             for block_size in params["block_sizes"]:
                 for layout in ("sequential", "shuffled"):
                     cases.append({**base, "block_size": block_size, "layout": layout})
-            for batch in params["paged_batches"]:
+            for batch in params["paged_batches"] if variant == "paged" else ():
                 # Scheduler ma limit max_num_batched_tokens, a maska prefillu rośnie z (batch*ctx)^2.
                 if batch * context <= MAX_MODEL_LEN:
                     cases.append({**base, "batch": batch, "block_size": MAIN_BLOCK_SIZE,
@@ -695,15 +676,15 @@ def summarize(records: list[dict[str, Any]], reps: int) -> list[dict[str, Any]]:
             if ratio:
                 row.update({f"vs_hf_{k}": ratio[k] for k in ("median", "min", "max", "clean_rounds")})
         if batch == 1 and variant == "paged":
-            view = passes.get((context, 1, "paged_view", MAIN_BLOCK_SIZE, "sequential"))
-            net = paired(plain, view["plain"], lambda a, b: step(a) - step(b)) if view else None
-            if net:
-                row.update({f"minus_view_ms_{k}": net[k] for k in ("median", "min", "max", "clean_rounds")})
-                share = paired(plain, view["plain"], lambda a, b: 1 - step(b) / step(a))
-                row["net_copy_share"] = share["median"]
+            old = passes.get((context, 1, "token_copy", block_size, layout))
+            saved = paired(old["plain"], plain, lambda a, b: step(a) - step(b)) if old else None
+            if saved:
+                row.update({f"saved_ms_{k}": saved[k] for k in ("median", "min", "max", "clean_rounds")})
+                share = paired(old["plain"], plain, lambda a, b: 1 - step(b) / step(a))
+                row["saved_share"] = share["median"]
         # Porównanie jest tyle warte, ile mniej wiarygodna z dwóch stron.
         row["comparison_reliable"] = all(
-            row[k] >= need for k in ("clean_rounds", "vs_hf_clean_rounds", "minus_view_ms_clean_rounds")
+            row[k] >= need for k in ("clean_rounds", "vs_hf_clean_rounds", "saved_ms_clean_rounds")
             if k in row
         )
         summary.append(row)
@@ -716,13 +697,13 @@ def print_summary(summary: list[dict[str, Any]]) -> None:
             return
         print(f"\n{title}")
         print(f"{'ctx':>5} {'variant':<10} {'bs':>3} {'layout':<10} {'bat':>3} {'decode ms (min-max)':<26}"
-              f"{'prefill ms':>11} {'vs hf':>6} {'-view ms':>9} {'gather':>7} {'cat':>6} {'sdpa':>6} ok")
+              f"{'prefill ms':>11} {'vs hf':>6} {'saved ms':>9} {'gather':>7} {'cat':>6} {'sdpa':>6} ok")
         for r in rows:
             decode = f"{r['decode_ms_median']:.1f} ({r['decode_ms_min']:.1f}-{r['decode_ms_max']:.1f})"
             fmt = lambda key, spec: format(r[key], spec) if r.get(key) is not None else "-"
             print(f"{r['context']:>5} {r['variant']:<10} {r['block_size']:>3} {r['layout']:<10} {r['batch']:>3} "
                   f"{decode:<26}{r['prefill_ms_median']:>11.0f} {fmt('vs_hf_median', '.2f'):>6} "
-                  f"{fmt('minus_view_ms_median', '.1f'):>9} {fmt('share_gather', '.1%'):>7} "
+                  f"{fmt('saved_ms_median', '.1f'):>9} {fmt('share_gather', '.1%'):>7} "
                   f"{fmt('share_cache_cat', '.1%'):>6} {fmt('share_sdpa', '.1%'):>6} "
                   f"{'yes' if r['comparison_reliable'] else 'SWAPPED'}")
 
@@ -837,8 +818,6 @@ def main() -> int:
                 failures.append(line)
 
     summary = summarize(records, args.reps)
-    main_rows = [r for r in summary if r["variant"] == "paged" and r["batch"] == 1]
-    over = [r for r in main_rows if r["share_gather"] > GATHER_SHARE_LIMIT]
     checks = [r["check"] for r in records]
     write_csv(out_dir / "passes.csv", [pass_row(r) for r in records])
     write_csv(out_dir / "summary.csv", summary)
@@ -856,8 +835,6 @@ def main() -> int:
         "token_check": {s: sum(c["status"] == s for c in checks) for s in ("exact", "near_tie", "FAIL")},
         "max_logit_diff": max((c["max_logit_diff"] for c in checks if c.get("max_logit_diff") is not None),
                               default=None),
-        "gather_over_20_percent": [[r["context"], r["block_size"], r["layout"], r["share_gather"]] for r in over],
-        "cheapest_candidate": GATHER_CANDIDATE if over else None,
         "failures": failures,
         "summary": summary,
     })

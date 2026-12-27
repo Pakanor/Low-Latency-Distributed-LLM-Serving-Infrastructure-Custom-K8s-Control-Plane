@@ -66,8 +66,8 @@ def test_attention_matches_manual_softmax(store_fixture, num_query_heads, kv_hea
     query = torch.randn(1, num_query_heads, query_tokens, head_dim)
     output = _attend(query, kv[:, 0], context, scale)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 
@@ -97,8 +97,8 @@ def test_attention_stable_with_large_and_negative_values(store_fixture, num_quer
     query = torch.randn(1, num_query_heads, query_tokens, head_dim) * 50.0
     output = _attend(query, kv[:, 0], context, 0.35)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 
@@ -133,8 +133,8 @@ def test_attention_various_prompt_lengths(store_fixture, prompt_lens):
     query = torch.randn(1, 4, query_tokens, 8)
     output = _attend(query, kv[:, 0], context, 0.35)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 

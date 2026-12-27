@@ -49,9 +49,7 @@ class PagedStepContext:
         self.scatter_slots = store.build_slot_mapping(
             self.sequences, self.start_positions, self.new_token_counts
         )
-        self.gather_slots = store.build_slot_mapping(
-            self.sequences, [0] * len(self.sequences), self.context_lens
-        )
+        self.gather_index = store.build_gather_index(self.sequences, self.context_lens)
 
         self._mask: Optional[torch.Tensor] = None
 
@@ -139,8 +137,8 @@ def paged_attention_forward(
     store.scatter_layer_kv(layer_idx, new_keys, new_values, context.scatter_slots)
 
     scale = scaling if scaling is not None else module.scaling
-    context_keys = store.gather_layer_keys(layer_idx, context.gather_slots)
-    context_values = store.gather_layer_values(layer_idx, context.gather_slots)
+    context_keys = store.gather_layer_keys(layer_idx, context.gather_index)
+    context_values = store.gather_layer_values(layer_idx, context.gather_index)
     context_keys = context_keys.unsqueeze(0).transpose(1, 2)
     context_values = context_values.unsqueeze(0).transpose(1, 2)
 

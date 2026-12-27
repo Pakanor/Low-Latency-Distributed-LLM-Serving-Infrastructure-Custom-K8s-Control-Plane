@@ -1,6 +1,7 @@
 import torch
 from transformers import LlamaConfig, LlamaForCausalLM
 
+from app.memory.manager import BlockIndex
 from bench import gather_cost as gc
 
 import pytest
@@ -31,15 +32,17 @@ def test_variants_generate_the_same_tokens_and_trace_the_real_path(tiny_model):
     plain = gc.run_pass(tiny_model, prompt, case("paged"), PARAMS, False)
     paged = gc.run_pass(tiny_model, prompt, case("paged"), PARAMS, True)
     shuffled = gc.run_pass(tiny_model, prompt, case("paged", 8, "shuffled"), PARAMS, True)
-    view = gc.run_pass(tiny_model, prompt, case("paged_view"), PARAMS, True)
+    token_copy = gc.run_pass(tiny_model, prompt, case("token_copy", 8, "shuffled"), PARAMS, True)
 
-    for other in (plain, paged, shuffled, view):
+    for other in (plain, paged, shuffled, token_copy):
         assert other["tokens"] == hf["tokens"]
     assert len(hf["tokens"][0]) == 6
     # 2 layers x (keys, values)
     assert paged["calls_per_step"]["gather"] == 4
     assert paged["calls_per_step"]["scatter"] == 2
     assert paged["calls_per_step"]["sdpa"] == hf["calls_per_step"]["sdpa"] == 2
+    for other in (shuffled, token_copy):
+        assert other["calls_per_step"]["gather"] == 4
     assert hf["calls_per_step"]["cache_cat"] == 2
     assert plain["calls_per_step"] == {}
     assert paged["adjacent_fraction"] == 1.0
@@ -113,3 +116,17 @@ def test_compare_to_reference_sees_real_differences(tiny_model, tmp_path):
     gc.compare_to_reference(plain, traced, tmp_path, create=False)
     assert traced["check"]["status"] == "FAIL"
     assert abs(traced["check"]["max_logit_diff"] - 0.5) < 1e-3
+
+
+@pytest.mark.parametrize("variant,layout,expected", [
+    ("paged", "sequential", slice),
+    ("paged", "shuffled", BlockIndex),
+    ("token_copy", "sequential", torch.Tensor),
+    ("token_copy", "shuffled", torch.Tensor),
+])
+def test_variants_read_the_pool_as_described(tiny_model, variant, layout, expected):
+    driver = gc.PagedDriver(tiny_model, gc.make_prompt(40, 200, 1), 4, 8, layout,
+                            token_copy=variant == "token_copy", seed=3)
+    driver.step()
+    index = tiny_model.model.layers[0].self_attn.paged_context.gather_index
+    assert isinstance(index, expected)
