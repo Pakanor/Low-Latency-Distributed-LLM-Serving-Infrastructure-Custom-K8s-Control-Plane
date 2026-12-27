@@ -215,6 +215,10 @@ async def create_completion(request: CompletionRequest, raw: Request):
                 sequence.abandon_requested = True
                 step_event.set()
 
+        if sequence.finish_reason == "error":
+            yield json.dumps({"error": "generation_failed", "finished": True})
+            return
+
         yield json.dumps({"finished": True, "text": ""})
 
     return EventSourceResponse(token_generator())
@@ -247,6 +251,9 @@ async def generate(req: GenerateRequest, raw: Request):
                 sequence.abandon_requested = True
                 step_event.set()
                 raise HTTPException(status_code=504, detail="Request timed out")
+
+        if sequence.finish_reason == "error":
+            raise HTTPException(status_code=500, detail="Generation failed")
 
         generated_tokens = sequence.output_token_ids
         text = tokenizer.decode(generated_tokens, skip_special_tokens=True)

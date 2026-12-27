@@ -1,8 +1,11 @@
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
 from app.config import DEFAULT_CONFIG
 from app.scheduler.sequence import Sequence, SequenceStatus
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -154,8 +157,17 @@ class Scheduler:
                 i += 1
                 continue
 
+            try:
+                self._allocate_prefix(seq)
+            except Exception:
+                # Keep it waiting; this step's reserved slots must still be run.
+                logger.exception("Prefix allocation failed for sequence %s", seq.seq_id)
+                self._free_blocks(seq)
+                ignored.append(seq)
+                i += 1
+                continue
+
             self.waiting.pop(i)
-            self._allocate_prefix(seq)
             seq.status = SequenceStatus.RUNNING
             self.running.append(seq)
             scheduled_prefills.append(seq)

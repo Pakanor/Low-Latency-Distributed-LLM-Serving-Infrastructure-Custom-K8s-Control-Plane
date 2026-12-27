@@ -234,6 +234,7 @@ class LLMEngine:
 
             all_active_seqs = prefills + decodes
 
+        failed: List[Sequence] = []
         for sequences, is_prefill in ((prefills, True), (decodes, False)):
             if not sequences:
                 continue
@@ -244,10 +245,23 @@ class LLMEngine:
                 valid.append(seq)
             if not valid:
                 continue
-            for seq, next_token in zip(valid, self._forward_group(valid, is_prefill)):
+            try:
+                next_tokens = self._forward_group(valid, is_prefill)
+            except Exception:
+                # Slots are reserved but their KV may be unwritten: not resumable.
+                logger.exception(
+                    "Forward pass failed, ending sequences %s",
+                    [seq.seq_id for seq in valid],
+                )
+                failed.extend(valid)
+                continue
+            for seq, next_token in zip(valid, next_tokens):
                 seq.append_token(next_token)
 
         with self._scheduler_lock:
+            for seq in failed:
+                self.scheduler.free_sequence(seq, "error")
+
             finished = [s for s in all_active_seqs if s.status == SequenceStatus.FINISHED]
             running = [s for s in all_active_seqs if s.status == SequenceStatus.RUNNING]
 
