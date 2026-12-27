@@ -106,12 +106,12 @@ def test_paged_cache_holds_history_for_every_layer(model_and_tokenizer):
         HEAD_DIM,
     )
 
-    gather_slots = PagedStepContext(store, [seq], [0], [0]).gather_slots
-    assert gather_slots.numel() == 0
+    gather_index = PagedStepContext(store, [seq], [0], [0]).gather_index
+    assert gather_index.numel() == 0
 
     full_context = PagedStepContext(store, [seq], [0], [len(prompt_ids)])
     for layer_idx in (0, NUM_LAYERS // 2, NUM_LAYERS - 1):
-        layer_keys = store.gather_layer_keys(layer_idx, full_context.gather_slots)
+        layer_keys = store.gather_layer_keys(layer_idx, full_context.gather_index)
         assert layer_keys.shape == (len(prompt_ids), NUM_KV_HEADS, HEAD_DIM)
         assert torch.isfinite(layer_keys).all()
         assert layer_keys.abs().sum() > 0

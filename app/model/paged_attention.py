@@ -19,21 +19,6 @@ from app.scheduler.sequence import Sequence
 
 PAGED_ATTENTION_NAME = "paged"
 
-# Optional pluggable backend (set by tests or via select_backend wiring).
-# None => use the inline reference SDPA path (always correct).
-_BACKEND = None
-_FALLBACK_BACKEND = None
-
-
-def _get_fallback_backend():
-    global _FALLBACK_BACKEND
-    if _FALLBACK_BACKEND is None:
-        from app.model.attention_backends import TorchSdpBackend
-
-        _FALLBACK_BACKEND = TorchSdpBackend()
-    return _FALLBACK_BACKEND
-
-
 class PagedStepContext:
     """Slot bookkeeping and attention mask for a single engine step."""
 
@@ -64,9 +49,7 @@ class PagedStepContext:
         self.scatter_slots = store.build_slot_mapping(
             self.sequences, self.start_positions, self.new_token_counts
         )
-        self.gather_slots = store.build_slot_mapping(
-            self.sequences, [0] * len(self.sequences), self.context_lens
-        )
+        self.gather_index = store.build_gather_index(self.sequences, self.context_lens)
 
         self._mask: Optional[torch.Tensor] = None
 
@@ -154,16 +137,8 @@ def paged_attention_forward(
     store.scatter_layer_kv(layer_idx, new_keys, new_values, context.scatter_slots)
 
     scale = scaling if scaling is not None else module.scaling
-    backend = _BACKEND
-    if backend is not None and backend.supports(context, query.shape[2]):
-        return backend.attend(query, store, layer_idx, context, scale, dropout), None
-    if backend is not None and not backend.supports(context, query.shape[2]):
-        # Fallback preserves correctness for unsupported shapes (e.g. prefill on
-        # a decode-only native backend).
-        return _get_fallback_backend().attend(query, store, layer_idx, context, scale, dropout), None
-
-    context_keys = store.gather_layer_keys(layer_idx, context.gather_slots)
-    context_values = store.gather_layer_values(layer_idx, context.gather_slots)
+    context_keys = store.gather_layer_keys(layer_idx, context.gather_index)
+    context_values = store.gather_layer_values(layer_idx, context.gather_index)
     context_keys = context_keys.unsqueeze(0).transpose(1, 2)
     context_values = context_values.unsqueeze(0).transpose(1, 2)
 

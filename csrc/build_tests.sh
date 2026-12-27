@@ -6,6 +6,7 @@
 #   allocator_audit_test  -> csrc/allocator_audit_test
 #   thread_safety_test    -> csrc/thread_safety_test
 #   fragmentation_bench   -> csrc/fragmentation_bench
+#   allocator_latency_bench -> csrc/allocator_latency_bench (use --build-type Release)
 #
 # Usage: build_tests.sh [--sanitize <asan|ubsan|tsan|none>] [--coverage] [--build-type <Debug|Release>]
 set -euo pipefail
@@ -70,5 +71,9 @@ build allocator_test       tests/allocator_test.cpp
 build allocator_audit_test tests/allocator_audit_test.cpp
 build thread_safety_test   tests/thread_safety_test.cpp
 build fragmentation_bench  benchmarks/fragmentation_bench.cpp
+
+# Recorded in the benchmark's CSV metadata. Keep last: it changes FLAGS.
+FLAGS+=("-DBENCH_CXXFLAGS=\"${FLAGS[*]}\"" "-DBENCH_BUILD_TYPE=\"${BUILD_TYPE}\"")
+build allocator_latency_bench benchmarks/allocator_latency_bench.cpp
 
 echo "[build_tests] done"

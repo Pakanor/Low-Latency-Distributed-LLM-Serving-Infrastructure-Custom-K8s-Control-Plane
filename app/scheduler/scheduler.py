@@ -1,8 +1,11 @@
+import logging
 from dataclasses import dataclass
 from typing import List, Optional
 
 from app.config import DEFAULT_CONFIG
 from app.scheduler.sequence import Sequence, SequenceStatus
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -44,13 +47,17 @@ class Scheduler:
 
         self.waiting: List[Sequence] = []
         self.running: List[Sequence] = []
-        self.swapped: List[Sequence] = []
 
     def add_sequence(self, seq: Sequence) -> None:
         if self.max_model_len is not None and seq.total_len + seq.max_tokens > self.max_model_len:
             raise ValueError(
                 f"Sequence {seq.seq_id} exceeds max_model_len: "
                 f"prompt+max_tokens ({seq.total_len + seq.max_tokens}) > {self.max_model_len}"
+            )
+        if seq.total_len > self.max_num_batched_tokens:
+            raise ValueError(
+                f"Sequence {seq.seq_id} exceeds max_num_batched_tokens: "
+                f"prompt ({seq.total_len}) > {self.max_num_batched_tokens}"
             )
         total_blocks = self.allocator.get_total_blocks()
         required_blocks = (
@@ -65,7 +72,7 @@ class Scheduler:
         self.waiting.append(seq)
 
     def has_unfinished_sequences(self) -> bool:
-        return bool(self.waiting or self.running or self.swapped)
+        return bool(self.waiting or self.running)
 
     def _allocate_prefix(self, seq: Sequence) -> None:
         if self.kv_cache_manager is not None:
@@ -123,8 +130,20 @@ class Scheduler:
 
         i = 0
         while i < len(self.waiting):
+            if len(self.running) >= self.max_batch_size:
+                ignored.extend(self.waiting[i:])
+                break
+
             seq = self.waiting[i]
             seq_len = seq.total_len
+            # Only a preempted sequence can outgrow the token budget. It is
+            # recomputed alone, and nothing behind it is admitted meanwhile:
+            # the running sequences then drain, so its turn always comes.
+            over_budget = seq_len > self.max_num_batched_tokens
+            if over_budget and (scheduled_decodes or scheduled_prefills):
+                ignored.extend(self.waiting[i:])
+                break
+
             needed_blocks = (seq_len + self.block_size - 1) // self.block_size
 
             if needed_blocks > self.allocator.get_num_free_blocks():
@@ -132,13 +151,22 @@ class Scheduler:
                 i += 1
                 continue
 
-            if current_batch_tokens + seq_len > self.max_num_batched_tokens:
+            if not over_budget and current_batch_tokens + seq_len > self.max_num_batched_tokens:
+                ignored.append(seq)
+                i += 1
+                continue
+
+            try:
+                self._allocate_prefix(seq)
+            except Exception:
+                # Keep it waiting; this step's reserved slots must still be run.
+                logger.exception("Prefix allocation failed for sequence %s", seq.seq_id)
+                self._free_blocks(seq)
                 ignored.append(seq)
                 i += 1
                 continue
 
             self.waiting.pop(i)
-            self._allocate_prefix(seq)
             seq.status = SequenceStatus.RUNNING
             self.running.append(seq)
             scheduled_prefills.append(seq)
@@ -150,15 +178,13 @@ class Scheduler:
             ignored_sequences=ignored,
         )
 
-    def free_sequence(self, seq: Sequence) -> None:
+    def free_sequence(self, seq: Sequence, reason: str = "abort") -> None:
         self._free_blocks(seq)
-        seq.status = SequenceStatus.FINISHED
+        seq.finish(reason)
         if seq in self.running:
             self.running.remove(seq)
         if seq in self.waiting:
             self.waiting.remove(seq)
-        if seq in self.swapped:
-            self.swapped.remove(seq)
 
     def is_full(self) -> bool:
         if self.allocator is None:

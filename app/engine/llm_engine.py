@@ -8,6 +8,7 @@ from app.scheduler.sequence import Sequence, SequenceStatus
 from app.scheduler.scheduler import Scheduler
 from app.memory.manager import PagedKVCacheManager
 from app.model.client import K8sModelClient
+from app.engine.sampling import sample_token
 from app.model.paged_attention import (
     PagedStepContext,
     register_paged_attention,
@@ -49,6 +50,10 @@ class LLMEngine:
         prompt_token_ids: List[int],
         max_tokens: int = 128,
         deadline: Optional[float] = None,
+        eos_token_id: Optional[int] = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: Optional[int] = None,
     ) -> Sequence:
         with self._seq_counter_lock:
             self.seq_counter += 1
@@ -58,7 +63,15 @@ class LLMEngine:
             prompt_token_ids=prompt_token_ids,
             max_tokens=max_tokens,
             deadline=deadline,
+            eos_token_id=eos_token_id,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
         )
+        if temperature > 0 and (
+            self.model is None or not callable(getattr(self.model, "forward", None))
+        ):
+            raise ValueError("temperature > 0 needs a local model: the remote model client only decodes greedily")
         with self._scheduler_lock:
             self.scheduler.add_sequence(seq)
         return seq
@@ -68,9 +81,13 @@ class LLMEngine:
             if self.scheduler is None:
                 return []
             freed: List[Sequence] = []
-            now = time.time()
+            now = time.monotonic()
             for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
-                if seq.abandon_requested or (seq.deadline is not None and now >= seq.deadline):
+                # Deadline first: a handler that times out also sets abandon_requested.
+                if seq.deadline is not None and now >= seq.deadline:
+                    self.scheduler.free_sequence(seq, reason="timeout")
+                    freed.append(seq)
+                elif seq.abandon_requested:
                     self.scheduler.free_sequence(seq)
                     freed.append(seq)
             return freed
@@ -106,9 +123,15 @@ class LLMEngine:
         with torch.no_grad():
             input_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
             outputs = self.model(input_tensor, past_key_values=past_kv, use_cache=True)
-            next_token_id = int(torch.argmax(outputs.logits[0, -1, :]))
+            next_token_id = self._pick_token(outputs.logits[0, -1, :], seq)
             self._write_paged_kv_cache(seq, outputs.past_key_values, is_prefill=is_prefill)
         return next_token_id, outputs.past_key_values
+
+    @staticmethod
+    def _pick_token(logits: torch.Tensor, seq: Optional[Sequence]) -> int:
+        if seq is None:
+            return sample_token(logits)
+        return sample_token(logits, seq.temperature, seq.top_p, seq.generator)
 
     def _write_paged_kv_cache(
         self,
@@ -199,8 +222,8 @@ class LLMEngine:
 
         cu_seqlens = context.cu_seqlens
         return [
-            int(logits[0, int(cu_seqlens[index + 1]) - 1].argmax())
-            for index in range(len(sequences))
+            self._pick_token(logits[0, int(cu_seqlens[index + 1]) - 1], seq)
+            for index, seq in enumerate(sequences)
         ]
 
     def _forward_group(
@@ -234,6 +257,7 @@ class LLMEngine:
 
             all_active_seqs = prefills + decodes
 
+        failed: List[Sequence] = []
         for sequences, is_prefill in ((prefills, True), (decodes, False)):
             if not sequences:
                 continue
@@ -244,10 +268,23 @@ class LLMEngine:
                 valid.append(seq)
             if not valid:
                 continue
-            for seq, next_token in zip(valid, self._forward_group(valid, is_prefill)):
+            try:
+                next_tokens = self._forward_group(valid, is_prefill)
+            except Exception:
+                # Slots are reserved but their KV may be unwritten: not resumable.
+                logger.exception(
+                    "Forward pass failed, ending sequences %s",
+                    [seq.seq_id for seq in valid],
+                )
+                failed.extend(valid)
+                continue
+            for seq, next_token in zip(valid, next_tokens):
                 seq.append_token(next_token)
 
         with self._scheduler_lock:
+            for seq in failed:
+                self.scheduler.free_sequence(seq, "error")
+
             finished = [s for s in all_active_seqs if s.status == SequenceStatus.FINISHED]
             running = [s for s in all_active_seqs if s.status == SequenceStatus.RUNNING]
 

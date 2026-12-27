@@ -1,10 +1,11 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from app.memory.manager import PagedKVCacheManager
-from app.model.attention_backends import TorchSdpBackend
-from app.model.paged_attention import PagedStepContext
+from app.model.paged_attention import PagedStepContext, paged_attention_forward
 from app.scheduler.sequence import Sequence
 
 
@@ -26,6 +27,14 @@ def _make_context(store, prompt_lens):
         store.allocate_prefix_blocks(seq)
         sequences.append(seq)
     return sequences, PagedStepContext(store, sequences, [0] * len(sequences), list(prompt_lens))
+
+
+def _attend(query, kv, context, scale):
+    """Run the attention the engine uses; it scatters kv into the store itself."""
+    module = SimpleNamespace(paged_context=context, layer_idx=0, scaling=scale)
+    states = kv.transpose(0, 1).unsqueeze(0)
+    output, _ = paged_attention_forward(module, query, states, states, scaling=scale)
+    return output
 
 
 def _manual_attention(query, key, value, mask, scale, enable_gqa):
@@ -53,14 +62,12 @@ def test_attention_matches_manual_softmax(store_fixture, num_query_heads, kv_hea
 
     torch.manual_seed(1234)
     kv = torch.randn(context_tokens, 1, kv_heads, head_dim)
-    store.scatter_kv(kv, kv, context.scatter_slots)
 
     query = torch.randn(1, num_query_heads, query_tokens, head_dim)
-    backend = TorchSdpBackend()
-    output = backend.attend(query, store, 0, context, scale, 0.0)
+    output = _attend(query, kv[:, 0], context, scale)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 
@@ -86,14 +93,12 @@ def test_attention_stable_with_large_and_negative_values(store_fixture, num_quer
 
     torch.manual_seed(777)
     kv = torch.randn(context_tokens, 1, kv_heads, head_dim) * 50.0
-    store.scatter_kv(kv, kv, context.scatter_slots)
 
     query = torch.randn(1, num_query_heads, query_tokens, head_dim) * 50.0
-    backend = TorchSdpBackend()
-    output = backend.attend(query, store, 0, context, 0.35, 0.0)
+    output = _attend(query, kv[:, 0], context, 0.35)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 
@@ -124,14 +129,12 @@ def test_attention_various_prompt_lengths(store_fixture, prompt_lens):
 
     torch.manual_seed(99)
     kv = torch.randn(context_tokens, 1, 2, 8)
-    store.scatter_kv(kv, kv, context.scatter_slots)
 
     query = torch.randn(1, 4, query_tokens, 8)
-    backend = TorchSdpBackend()
-    output = backend.attend(query, store, 0, context, 0.35, 0.0)
+    output = _attend(query, kv[:, 0], context, 0.35)
 
-    context_keys = store.gather_layer_keys(0, context.gather_slots)
-    context_values = store.gather_layer_values(0, context.gather_slots)
+    context_keys = store.gather_layer_keys(0, context.gather_index)
+    context_values = store.gather_layer_values(0, context.gather_index)
     gathered_keys = context_keys.unsqueeze(0).transpose(1, 2)
     gathered_values = context_values.unsqueeze(0).transpose(1, 2)
 

@@ -76,7 +76,6 @@ def run_variant(model, workload: Iterable[Request], variant: str, tokens_per_blo
         block_size=tokens_per_block,
         dtype=dtype,
         device=device,
-        total_cpu_blocks=1,
     )
     scheduler = Scheduler(
         kv_cache_manager=manager,

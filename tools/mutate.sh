@@ -7,8 +7,8 @@
 # all tests still pass.
 #
 # Usage:
-#   tools/mutate.sh                 # run the default mutant set (M1,M2,M5,M7,M8,M11)
-#   tools/mutate.sh M7 M8 M11       # run specific mutants
+#   tools/mutate.sh                 # run the default mutant set (M1,M2,M3,M4)
+#   tools/mutate.sh M3 M4           # run specific mutants
 #   tools/mutate.sh --list          # list available mutants
 #   PA_MUT_KEEP=1 tools/mutate.sh   # keep the /tmp work dir for inspection
 #
@@ -37,7 +37,7 @@ fi
 # Mutants to run (default set). Each entry: NAME
 MUTANTS=("$@")
 if [[ ${#MUTANTS[@]} -eq 0 ]]; then
-    MUTANTS=(M1 M2 M5 M7 M8 M11)
+    MUTANTS=(M1 M2 M3 M4)
 fi
 
 rm -rf "${WORK}"
@@ -81,27 +81,11 @@ MUTANTS = {
            "        if (blocks_[block_id].ref_count == 0) {\n"
            "            (void)block_id;\n"
            "        }\n"),
-    # M5: allocate_block skips cleanup_stale_cpu_mapping
-    "M5": ("        cleanup_stale_cpu_mapping(block_id);\n"
-           "        blocks_[block_id].ref_count = 1;\n"
-           "        return block_id;\n",
-           "        blocks_[block_id].ref_count = 1;\n"
-           "        return block_id;\n"),
-    # M7: get_host_ptr returns the pool base instead of the per-block pointer
-    "M7": ("        return reinterpret_cast<uintptr_t>(cpu_block_ptrs_[cpu_block_id]);\n",
-           "        return reinterpret_cast<uintptr_t>(base_host_ptr_);\n"),
-    # M8: swap_in forgets to mark the CPU block FREE (state/free-list diverge)
-    "M8": ("        cpu_block_states_[cpu_block_id] = CpuBlockState::FREE;\n"
-           "        cpu_free_blocks_.push_back(cpu_block_id);\n"
-           "\n"
-           "        // Find and remove the reverse mapping\n",
-           "        cpu_free_blocks_.push_back(cpu_block_id);\n"
-           "\n"
-           "        // Find and remove the reverse mapping\n"),
-    # M11: free_block's swapped path drops the ref_count == 0 guard
-    "M11": ("            if (blocks_[block_id].ref_count == 0 &&\n"
-            "                static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&\n",
-            "            if (static_cast<size_t>(cpu_block_id) < total_cpu_blocks_ &&\n"),
+    # M3: a reissued id keeps its old generation
+    "M3": ("        ++blocks_[block_id].generation;\n", ""),
+    # M4: free_block_if_current ignores the generation
+    "M4": ("        if (blocks_[block_id].generation != generation) {\n",
+           "        if (false && generation) {\n"),
 }
 
 if name not in MUTANTS:

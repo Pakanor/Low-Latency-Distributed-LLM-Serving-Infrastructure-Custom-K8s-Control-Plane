@@ -111,19 +111,15 @@ def test_block_size_is_tokens_not_bytes():
     dtype = torch.float32
     bytes_per_token = num_heads * head_dim * dtype.itemsize * 2
     tokens_per_block = 4
-    total_cpu_blocks = 32
 
     allocator = llm_allocator_cpp.PageAllocator(
         total_blocks=10,
         tokens_per_block=tokens_per_block,
         bytes_per_token=bytes_per_token,
-        total_cpu_blocks=total_cpu_blocks,
     )
 
     assert allocator.get_block_size() == tokens_per_block
     assert allocator.get_bytes_per_token() == bytes_per_token
-    expected_pool_bytes = total_cpu_blocks * tokens_per_block * bytes_per_token
-    assert allocator.get_host_pool_bytes() == expected_pool_bytes
 
 
 def _make_sequence(manager, seq_id, prompt_len):

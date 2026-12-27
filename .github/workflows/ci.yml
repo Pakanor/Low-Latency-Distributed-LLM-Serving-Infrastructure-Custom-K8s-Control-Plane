@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cpp:
+    name: C++ (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: release
+            flags: --build-type Release
+          - name: asan+ubsan
+            flags: --sanitize asan
+          - name: tsan
+            flags: --sanitize tsan
+    steps:
+      - uses: actions/checkout@v7
+      # TSan cannot map its shadow memory with the runner's default ASLR entropy.
+      - if: matrix.name == 'tsan'
+        run: sudo sysctl vm.mmap_rnd_bits=28
+      - run: bash csrc/build_tests.sh ${{ matrix.flags }}
+      - run: ./csrc/allocator_test
+      - run: ./csrc/allocator_audit_test
+      - run: ./csrc/thread_safety_test
+      - name: Mutation tests
+        if: matrix.name == 'release'
+        run: bash tools/mutate.sh
+
+  python:
+    name: Python
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      HF_HUB_OFFLINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: bash tools/ci_install.sh
+      - run: python -m pytest -q -m "not hf"
+
+  # Downloads SmolLM-135M and compares the engine with Hugging Face. Slow, so manual.
+  model:
+    name: Real model
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+      - run: bash tools/ci_install.sh
+      # Some of these tests are skipped when the model is not in the cache.
+      - run: python -c "from huggingface_hub import snapshot_download as d; d('HuggingFaceTB/SmolLM-135M-Instruct')"
+      - run: python -m pytest -q -m hf

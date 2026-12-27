@@ -1,12 +1,23 @@
 import torch
 import llm_allocator_cpp
-from typing import List, Tuple, Optional, Union
+from typing import List, NamedTuple, Tuple, Optional, Union
 from app.scheduler.sequence import Sequence
 from app.memory.strategies import (
     KVCacheMemoryStrategy,
     detect_strategy,
     strategy_from_device,
 )
+
+
+class BlockIndex(NamedTuple):
+    """Whole blocks to copy, then trimmed to the tokens in use."""
+
+    blocks: torch.Tensor
+    num_tokens: int
+
+
+# How to read a step's KV back: a slice is a view of the pool, the others copy.
+GatherIndex = Union[slice, BlockIndex, torch.Tensor]
 
 
 class PagedKVCacheManager:
@@ -16,7 +27,6 @@ class PagedKVCacheManager:
         config,
         total_blocks: int,
         block_size: int,
-        total_cpu_blocks: int = 32,
         dtype: torch.dtype = torch.float32,
         device: Optional[Union[str, torch.device]] = None,
         strategy: Optional[KVCacheMemoryStrategy] = None,
@@ -31,7 +41,6 @@ class PagedKVCacheManager:
             block_size=block_size,
             num_heads=num_kv_heads,
             head_dim=head_dim,
-            total_cpu_blocks=total_cpu_blocks,
             dtype=dtype,
             num_layers=config.num_hidden_layers,
             device=device,
@@ -44,7 +53,6 @@ class PagedKVCacheManager:
         block_size: int,
         num_heads: int,
         head_dim: int,
-        total_cpu_blocks: int = 32,
         dtype: torch.dtype = torch.float32,
         num_layers: int = 1,
         device: Optional[Union[str, torch.device]] = None,
@@ -65,7 +73,7 @@ class PagedKVCacheManager:
 
         bytes_per_token = num_layers * num_heads * head_dim * dtype.itemsize * 2
         self.allocator = llm_allocator_cpp.PageAllocator(
-            total_blocks, block_size, bytes_per_token, total_cpu_blocks
+            total_blocks, block_size, bytes_per_token
         )
 
         self.key_cache, self.value_cache = self.strategy.allocate_cache(
@@ -127,6 +135,30 @@ class PagedKVCacheManager:
             return torch.empty((0,), dtype=torch.long, device=self.device)
         return torch.cat(chunks)
 
+    def build_gather_index(self, sequences: List[Sequence], token_counts: List[int]) -> GatherIndex:
+        """Cheapest way to read the first ``token_counts`` tokens of every sequence.
+
+        One sequence needs no copy if its blocks are consecutive, and a copy of
+        whole blocks otherwise. Several sequences are packed token by token: a
+        block copy per sequence is slower for short ones.
+        """
+        if len(sequences) != 1 or token_counts[0] == 0:
+            return self.build_slot_mapping(sequences, [0] * len(sequences), token_counts)
+
+        seq, num_tokens = sequences[0], token_counts[0]
+        if seq.block_table is None:
+            raise ValueError(f"Sequence {seq.seq_id} has no block table")
+        if num_tokens > seq.block_table.get_tokens_count():
+            raise ValueError(f"Sequence {seq.seq_id}: {num_tokens} tokens exceed the allocated ones")
+
+        num_blocks = (num_tokens + self.block_size - 1) // self.block_size
+        blocks = seq.block_table.get_physical_blocks()[:num_blocks]
+        first = blocks[0]
+        if blocks == list(range(first, first + num_blocks)):
+            start = first * self.block_size
+            return slice(start, start + num_tokens)
+        return BlockIndex(torch.tensor(blocks, dtype=torch.long, device=self.device), num_tokens)
+
     def scatter_kv(
         self,
         keys: torch.Tensor,
@@ -167,11 +199,11 @@ class PagedKVCacheManager:
         self.key_cache[layer_idx].view(-1, self.num_heads, self.head_dim)[slot_mapping] = keys
         self.value_cache[layer_idx].view(-1, self.num_heads, self.head_dim)[slot_mapping] = values
 
-    def gather_layer_keys(self, layer_idx: int, slot_indices: torch.Tensor) -> torch.Tensor:
-        return self._gather_layer(self.key_cache, layer_idx, slot_indices)
+    def gather_layer_keys(self, layer_idx: int, index: GatherIndex) -> torch.Tensor:
+        return self._gather_layer(self.key_cache, layer_idx, index)
 
-    def gather_layer_values(self, layer_idx: int, slot_indices: torch.Tensor) -> torch.Tensor:
-        return self._gather_layer(self.value_cache, layer_idx, slot_indices)
+    def gather_layer_values(self, layer_idx: int, index: GatherIndex) -> torch.Tensor:
+        return self._gather_layer(self.value_cache, layer_idx, index)
 
     def write_prefix_kv(
         self,
@@ -291,12 +323,17 @@ class PagedKVCacheManager:
         self,
         cache: torch.Tensor,
         layer_idx: int,
-        slot_indices: torch.Tensor,
+        index: GatherIndex,
     ) -> torch.Tensor:
         self._validate_layer_idx(layer_idx)
-        return cache[layer_idx].view(-1, self.num_heads, self.head_dim).index_select(
-            0, slot_indices
-        )
+        layer = cache[layer_idx]
+        if isinstance(index, BlockIndex):
+            copied = layer.index_select(0, index.blocks)
+            return copied.view(-1, self.num_heads, self.head_dim)[:index.num_tokens]
+        flat = layer.view(-1, self.num_heads, self.head_dim)
+        if isinstance(index, slice):
+            return flat[index]
+        return flat.index_select(0, index)
 
     def _sequence_slots(self, seq: Sequence, start_token: int, token_count: int) -> torch.Tensor:
         if seq.block_table is None:

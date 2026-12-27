@@ -12,6 +12,7 @@ import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from sse_starlette.sse import EventSourceResponse
 
+from app.api.detokenizer import IncrementalDetokenizer
 from app.config import DEFAULT_CONFIG, RuntimeConfig, configure_runtime
 from app.engine.llm_engine import LLMEngine
 from app.memory.strategies import resolve_device, resolve_dtype
@@ -32,7 +33,13 @@ step_event: Optional[asyncio.Event] = None
 sequence_events: dict[int, asyncio.Event] = {}
 
 
-def _admit(prompt_tokens: List[int], max_tokens: int) -> Sequence:
+def _admit(
+    prompt_tokens: List[int],
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    seed: Optional[int],
+) -> Sequence:
     if engine is None or tokenizer is None:
         raise HTTPException(status_code=503, detail="LLM Engine is not initialized")
     if engine.scheduler.is_full():
@@ -46,12 +53,29 @@ def _admit(prompt_tokens: List[int], max_tokens: int) -> Sequence:
             prompt_token_ids=prompt_tokens,
             max_tokens=max_tokens,
             deadline=deadline,
+            eos_token_id=getattr(tokenizer, "eos_token_id", None),
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     sequence_events[sequence.seq_id] = asyncio.Event()
     step_event.set()
     return sequence
+
+
+def _timed_out(sequence: Sequence) -> bool:
+    if sequence.is_finished():
+        return sequence.finish_reason == "timeout"
+    return sequence.deadline is not None and time.monotonic() >= sequence.deadline
+
+
+def _wait_seconds(sequence: Sequence) -> float:
+    """How long to wait for tokens before checking the client and deadline again."""
+    if sequence.deadline is None:
+        return 0.5
+    return min(0.5, max(0.0, sequence.deadline - time.monotonic()))
 
 
 def load_model(config: RuntimeConfig = DEFAULT_CONFIG) -> bool:
@@ -114,13 +138,17 @@ app = FastAPI(title="LLM Inference Engine API", lifespan=lifespan)
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     max_tokens: int = Field(default=50, ge=1, le=DEFAULT_CONFIG.max_model_len)
-    temperature: float = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: float = Field(default=0.95, ge=0.0, le=1.0)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: Optional[int] = Field(default=None, ge=0, lt=2**63)
 
 
 class CompletionRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     max_tokens: int = Field(default=16, ge=1, le=DEFAULT_CONFIG.max_model_len)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: Optional[int] = Field(default=None, ge=0, lt=2**63)
 
 
 engine: Optional[LLMEngine] = None
@@ -171,8 +199,25 @@ def health():
 @app.post("/v1/completions")
 async def create_completion(request: CompletionRequest, raw: Request):
     prompt_tokens = tokenizer.encode(request.prompt, add_special_tokens=True)
-    sequence = _admit(prompt_tokens, request.max_tokens)
+    sequence = _admit(prompt_tokens, request.max_tokens, request.temperature, request.top_p, request.seed)
     sequence_event = sequence_events[sequence.seq_id]
+
+    detokenizer = IncrementalDetokenizer(tokenizer)
+
+    def token_payloads(start: int) -> List[str]:
+        # The engine thread appends a token before it marks the sequence
+        # finished, so read the reason first: if it is set, the slice is complete.
+        # A failed or timed-out request ends with an error event instead.
+        is_finished = sequence.finish_reason in ("stop", "length")
+        new_tokens = sequence.output_token_ids[start:]
+        return [
+            json.dumps({
+                "text": detokenizer.add(token_id),
+                "token_id": token_id,
+                "finished": is_finished and index == len(new_tokens),
+            })
+            for index, token_id in enumerate(new_tokens, start=1)
+        ]
 
     async def token_generator() -> AsyncGenerator[str, None]:
         last_yielded_count = 0
@@ -185,37 +230,39 @@ async def create_completion(request: CompletionRequest, raw: Request):
                     return
 
                 try:
-                    await asyncio.wait_for(sequence_event.wait(), timeout=0.5)
+                    await asyncio.wait_for(sequence_event.wait(), timeout=_wait_seconds(sequence))
                 except asyncio.TimeoutError:
-                    continue
+                    if not _timed_out(sequence):
+                        continue
                 sequence_event.clear()
 
-                if sequence.deadline is not None and time.monotonic() >= sequence.deadline:
+                if _timed_out(sequence):
                     sequence.abandon_requested = True
                     step_event.set()
                     yield json.dumps({"error": "timeout", "finished": True})
                     return
 
-                current_outputs = sequence.output_token_ids
-                if len(current_outputs) > last_yielded_count:
-                    new_tokens = current_outputs[last_yielded_count:]
-                    last_yielded_count = len(current_outputs)
-                    is_finished = sequence.is_finished()
+                payloads = token_payloads(last_yielded_count)
+                last_yielded_count += len(payloads)
+                for payload in payloads:
+                    yield payload
 
-                    for token_id in new_tokens:
-                        payload = {
-                            "text": tokenizer.decode([token_id], skip_special_tokens=True),
-                            "token_id": token_id,
-                            "finished": is_finished,
-                        }
-                        yield json.dumps(payload)
+            # Tokens produced while the client was slow to read.
+            for payload in token_payloads(last_yielded_count):
+                yield payload
         finally:
             sequence_events.pop(sequence.seq_id, None)
             if not sequence.is_finished():
                 sequence.abandon_requested = True
                 step_event.set()
 
-        yield json.dumps({"finished": True, "text": ""})
+        if sequence.finish_reason == "error":
+            yield json.dumps({"error": "generation_failed", "finished": True})
+            return
+        if sequence.finish_reason == "timeout":
+            yield json.dumps({"error": "timeout", "finished": True})
+            return
+        yield json.dumps({"finished": True, "text": detokenizer.flush()})
 
     return EventSourceResponse(token_generator())
 
@@ -227,7 +274,7 @@ async def generate(req: GenerateRequest, raw: Request):
     if len(prompt_tokens) > DEFAULT_CONFIG.max_model_len:
         raise HTTPException(status_code=400, detail="Prompt too long")
 
-    sequence = _admit(prompt_tokens, req.max_tokens)
+    sequence = _admit(prompt_tokens, req.max_tokens, req.temperature, req.top_p, req.seed)
     sequence_event = sequence_events[sequence.seq_id]
 
     try:
@@ -238,15 +285,21 @@ async def generate(req: GenerateRequest, raw: Request):
                 raise HTTPException(status_code=499, detail="Client disconnected")
 
             try:
-                await asyncio.wait_for(sequence_event.wait(), timeout=0.5)
+                await asyncio.wait_for(sequence_event.wait(), timeout=_wait_seconds(sequence))
             except asyncio.TimeoutError:
-                continue
+                if not _timed_out(sequence):
+                    continue
             sequence_event.clear()
 
-            if sequence.deadline is not None and time.monotonic() >= sequence.deadline:
+            if _timed_out(sequence):
                 sequence.abandon_requested = True
                 step_event.set()
                 raise HTTPException(status_code=504, detail="Request timed out")
+
+        if sequence.finish_reason == "error":
+            raise HTTPException(status_code=500, detail="Generation failed")
+        if sequence.finish_reason == "timeout":
+            raise HTTPException(status_code=504, detail="Request timed out")
 
         generated_tokens = sequence.output_token_ids
         text = tokenizer.decode(generated_tokens, skip_special_tokens=True)

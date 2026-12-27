@@ -85,7 +85,7 @@ async def _fire_engine_request(
             resp = await client.post(
                 url,
                 json={"prompt": prompt, "max_tokens": max_tokens,
-                      "temperature": 1.0, "top_p": 0.95},
+                      "temperature": 0.0, "top_p": 1.0},
             )
             latency = time.perf_counter() - started
             if resp.status_code == 200:

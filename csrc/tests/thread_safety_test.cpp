@@ -7,7 +7,7 @@
 //
 // Invariants checked after join:
 //   - free_blocks_ + sum(ref_count) == total_blocks_
-//   - cpu_free_blocks_ + mapped cpu blocks == total_cpu_blocks_
+//   - no block was ever held by two threads at once
 //   - no data races (build with -fsanitize=thread)
 //
 // OOM exceptions from allocate_block are EXPECTED when the pool is under
@@ -30,7 +30,6 @@
 using namespace llm_infra;
 
 static constexpr int kTotalBlocks = 64;
-static constexpr int kCpuBlocks = 16;
 static constexpr int kBlockSize = 8;
 static constexpr int kThreads = 4;
 
@@ -39,10 +38,12 @@ struct ThreadState {
     std::atomic<long> allocs{0};
     std::atomic<long> frees{0};
     std::atomic<long> ooms{0};
+    std::atomic<long> conflicts{0};
 };
 
 int main() {
-    PageAllocator alloc(kTotalBlocks, kBlockSize, 4, kCpuBlocks);
+    PageAllocator alloc(kTotalBlocks, kBlockSize, 4);
+    std::vector<std::atomic<int>> owner(kTotalBlocks);  // thread holding each block, 0 = none
     std::vector<ThreadState> states(kThreads);
     std::vector<std::thread> workers;
 
@@ -57,6 +58,7 @@ int main() {
                     // allocate a block
                     try {
                         int bid = alloc.allocate_block();
+                        if (owner[bid].exchange(t + 1) != 0) st.conflicts.fetch_add(1);
                         held.push_back(bid);
                         st.allocs.fetch_add(1);
                     } catch (const std::exception&) {
@@ -68,6 +70,7 @@ int main() {
                     int bid = held[idx];
                     held[idx] = held.back();
                     held.pop_back();
+                    if (owner[bid].exchange(0) != t + 1) st.conflicts.fetch_add(1);
                     try {
                         alloc.free_block(bid);
                         st.frees.fetch_add(1);
@@ -80,6 +83,7 @@ int main() {
             }
             // Drain: free everything held.
             for (int bid : held) {
+                if (owner[bid].exchange(0) != t + 1) st.conflicts.fetch_add(1);
                 try { alloc.free_block(bid); } catch (const std::exception&) {}
             }
         });
@@ -90,11 +94,12 @@ int main() {
     for (auto& st : states) st.stop.store(true);
     for (auto& w : workers) w.join();
 
-    long total_allocs = 0, total_frees = 0, total_ooms = 0;
+    long total_allocs = 0, total_frees = 0, total_ooms = 0, total_conflicts = 0;
     for (const auto& st : states) {
         total_allocs += st.allocs.load();
         total_frees += st.frees.load();
         total_ooms += st.ooms.load();
+        total_conflicts += st.conflicts.load();
     }
     std::cout << "thread_safety: allocs=" << total_allocs
               << " frees=" << total_frees
@@ -103,15 +108,12 @@ int main() {
     // Final invariants.
     size_t free_blocks = alloc.get_num_free_blocks();
     size_t total = alloc.get_total_blocks();
-    size_t free_cpu = alloc.get_num_free_cpu_blocks();
-    size_t total_cpu = kCpuBlocks;
 
-    std::cerr << "free_blocks=" << free_blocks << " total_blocks=" << total
-              << " free_cpu=" << free_cpu << " total_cpu=" << total_cpu << "\n";
+    std::cerr << "free_blocks=" << free_blocks << " total_blocks=" << total << "\n";
     alloc.dump_state(std::cerr);
 
-    assert(free_blocks == total && "all GPU blocks must be free after drain");
-    assert(free_cpu == total_cpu && "all CPU blocks must be free after drain");
+    assert(total_conflicts == 0 && "a block must never have two owners");
+    assert(free_blocks == total && "all blocks must be free after drain");
 
     std::cout << "thread_safety: PASS\n";
     return 0;
