@@ -8,6 +8,7 @@ from app.scheduler.sequence import Sequence, SequenceStatus
 from app.scheduler.scheduler import Scheduler
 from app.memory.manager import PagedKVCacheManager
 from app.model.client import K8sModelClient
+from app.engine.sampling import sample_token
 from app.model.paged_attention import (
     PagedStepContext,
     register_paged_attention,
@@ -50,6 +51,9 @@ class LLMEngine:
         max_tokens: int = 128,
         deadline: Optional[float] = None,
         eos_token_id: Optional[int] = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: Optional[int] = None,
     ) -> Sequence:
         with self._seq_counter_lock:
             self.seq_counter += 1
@@ -60,7 +64,14 @@ class LLMEngine:
             max_tokens=max_tokens,
             deadline=deadline,
             eos_token_id=eos_token_id,
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
         )
+        if temperature > 0 and (
+            self.model is None or not callable(getattr(self.model, "forward", None))
+        ):
+            raise ValueError("temperature > 0 needs a local model: the remote model client only decodes greedily")
         with self._scheduler_lock:
             self.scheduler.add_sequence(seq)
         return seq
@@ -108,9 +119,15 @@ class LLMEngine:
         with torch.no_grad():
             input_tensor = torch.tensor(input_ids, dtype=torch.long).unsqueeze(0)
             outputs = self.model(input_tensor, past_key_values=past_kv, use_cache=True)
-            next_token_id = int(torch.argmax(outputs.logits[0, -1, :]))
+            next_token_id = self._pick_token(outputs.logits[0, -1, :], seq)
             self._write_paged_kv_cache(seq, outputs.past_key_values, is_prefill=is_prefill)
         return next_token_id, outputs.past_key_values
+
+    @staticmethod
+    def _pick_token(logits: torch.Tensor, seq: Optional[Sequence]) -> int:
+        if seq is None:
+            return sample_token(logits)
+        return sample_token(logits, seq.temperature, seq.top_p, seq.generator)
 
     def _write_paged_kv_cache(
         self,
@@ -201,8 +218,8 @@ class LLMEngine:
 
         cu_seqlens = context.cu_seqlens
         return [
-            int(logits[0, int(cu_seqlens[index + 1]) - 1].argmax())
-            for index in range(len(sequences))
+            self._pick_token(logits[0, int(cu_seqlens[index + 1]) - 1], seq)
+            for index, seq in enumerate(sequences)
         ]
 
     def _forward_group(

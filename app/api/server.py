@@ -32,7 +32,13 @@ step_event: Optional[asyncio.Event] = None
 sequence_events: dict[int, asyncio.Event] = {}
 
 
-def _admit(prompt_tokens: List[int], max_tokens: int) -> Sequence:
+def _admit(
+    prompt_tokens: List[int],
+    max_tokens: int,
+    temperature: float,
+    top_p: float,
+    seed: Optional[int],
+) -> Sequence:
     if engine is None or tokenizer is None:
         raise HTTPException(status_code=503, detail="LLM Engine is not initialized")
     if engine.scheduler.is_full():
@@ -47,6 +53,9 @@ def _admit(prompt_tokens: List[int], max_tokens: int) -> Sequence:
             max_tokens=max_tokens,
             deadline=deadline,
             eos_token_id=getattr(tokenizer, "eos_token_id", None),
+            temperature=temperature,
+            top_p=top_p,
+            seed=seed,
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -115,13 +124,17 @@ app = FastAPI(title="LLM Inference Engine API", lifespan=lifespan)
 class GenerateRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     max_tokens: int = Field(default=50, ge=1, le=DEFAULT_CONFIG.max_model_len)
-    temperature: float = Field(default=1.0, ge=0.0, le=2.0)
-    top_p: float = Field(default=0.95, ge=0.0, le=1.0)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: Optional[int] = Field(default=None, ge=0, lt=2**63)
 
 
 class CompletionRequest(BaseModel):
     prompt: str = Field(..., min_length=1)
     max_tokens: int = Field(default=16, ge=1, le=DEFAULT_CONFIG.max_model_len)
+    temperature: float = Field(default=0.0, ge=0.0, le=2.0)
+    top_p: float = Field(default=1.0, gt=0.0, le=1.0)
+    seed: Optional[int] = Field(default=None, ge=0, lt=2**63)
 
 
 engine: Optional[LLMEngine] = None
@@ -172,7 +185,7 @@ def health():
 @app.post("/v1/completions")
 async def create_completion(request: CompletionRequest, raw: Request):
     prompt_tokens = tokenizer.encode(request.prompt, add_special_tokens=True)
-    sequence = _admit(prompt_tokens, request.max_tokens)
+    sequence = _admit(prompt_tokens, request.max_tokens, request.temperature, request.top_p, request.seed)
     sequence_event = sequence_events[sequence.seq_id]
 
     async def token_generator() -> AsyncGenerator[str, None]:
@@ -232,7 +245,7 @@ async def generate(req: GenerateRequest, raw: Request):
     if len(prompt_tokens) > DEFAULT_CONFIG.max_model_len:
         raise HTTPException(status_code=400, detail="Prompt too long")
 
-    sequence = _admit(prompt_tokens, req.max_tokens)
+    sequence = _admit(prompt_tokens, req.max_tokens, req.temperature, req.top_p, req.seed)
     sequence_event = sequence_events[sequence.seq_id]
 
     try:

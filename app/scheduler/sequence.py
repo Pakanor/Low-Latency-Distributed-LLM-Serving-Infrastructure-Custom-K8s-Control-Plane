@@ -1,7 +1,9 @@
+import math
 import time
 from enum import Enum
 from typing import List, Optional
 import llm_allocator_cpp
+import torch
 
 
 class SequenceStatus(Enum):
@@ -20,12 +22,19 @@ class Sequence:
         max_tokens: int = 128,
         eos_token_id: Optional[int] = None,
         deadline: Optional[float] = None,
+        temperature: float = 0.0,
+        top_p: float = 1.0,
+        seed: Optional[int] = None,
     ) -> None:
         self.seq_id = seq_id
         self.prompt = prompt
         self.prompt_token_ids = list(prompt_token_ids or [])
         if not prompt_token_ids and not prompt:
             raise ValueError(f"Sequence {seq_id}: Prompt and prompt_token_ids cannot be both empty.")
+        if not (math.isfinite(temperature) and temperature >= 0):
+            raise ValueError(f"Sequence {seq_id}: temperature must be >= 0, got {temperature}")
+        if not 0 < top_p <= 1:
+            raise ValueError(f"Sequence {seq_id}: top_p must be in (0, 1], got {top_p}")
 
         self.output_token_ids: List[int] = []
         self.status = SequenceStatus.WAITING
@@ -34,6 +43,12 @@ class Sequence:
         self.eos_token_id = eos_token_id
         self.block_table: Optional[llm_allocator_cpp.SequenceBlockTable] = None
         self.deadline = deadline
+        self.temperature = temperature
+        self.top_p = top_p
+        # None draws from torch's global generator.
+        self.generator: Optional[torch.Generator] = None
+        if seed is not None:
+            self.generator = torch.Generator().manual_seed(seed)
         self.abandon_requested: bool = False
         # Why the sequence ended: "stop", "length", "timeout", "abort" or "error".
         self.finish_reason: Optional[str] = None
