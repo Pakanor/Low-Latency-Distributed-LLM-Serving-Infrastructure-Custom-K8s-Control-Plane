@@ -1,6 +1,7 @@
 import torch
 import llm_allocator_cpp
 from typing import List, NamedTuple, Tuple, Optional, Union
+from app.memory.prefix_cache import PrefixCache, extend_block_digests
 from app.scheduler.sequence import Sequence
 from app.memory.strategies import (
     KVCacheMemoryStrategy,
@@ -30,6 +31,7 @@ class PagedKVCacheManager:
         dtype: torch.dtype = torch.float32,
         device: Optional[Union[str, torch.device]] = None,
         strategy: Optional[KVCacheMemoryStrategy] = None,
+        enable_prefix_cache: bool = False,
     ) -> "PagedKVCacheManager":
         num_attention_heads = config.num_attention_heads
         num_kv_heads = getattr(config, "num_key_value_heads", num_attention_heads)
@@ -45,6 +47,7 @@ class PagedKVCacheManager:
             num_layers=config.num_hidden_layers,
             device=device,
             strategy=strategy,
+            enable_prefix_cache=enable_prefix_cache,
         )
 
     def __init__(
@@ -57,6 +60,7 @@ class PagedKVCacheManager:
         num_layers: int = 1,
         device: Optional[Union[str, torch.device]] = None,
         strategy: Optional[KVCacheMemoryStrategy] = None,
+        enable_prefix_cache: bool = False,
     ) -> None:
         self.block_size = block_size
         self.num_heads = num_heads
@@ -75,6 +79,11 @@ class PagedKVCacheManager:
         self.allocator = llm_allocator_cpp.PageAllocator(
             total_blocks, block_size, bytes_per_token
         )
+
+        self.prefix_cache = PrefixCache(self.allocator) if enable_prefix_cache else None
+        # Prompt tokens looked up in the prefix cache and found there.
+        self.prefix_query_tokens = 0
+        self.prefix_hit_tokens = 0
 
         self.key_cache, self.value_cache = self.strategy.allocate_cache(
             total_blocks, block_size, num_layers, num_heads, head_dim, dtype
@@ -95,6 +104,16 @@ class PagedKVCacheManager:
         self.init_sequence_table(seq)
         assert seq.block_table is not None
 
+        if self.prefix_cache is not None and seq.block_table.get_tokens_count() == 0:
+            cached = self._cached_prefix(seq)
+            for block in cached:
+                seq.block_table.append_shared_block(block)
+            self.prefix_cache.touch(seq.block_digests[:len(cached)])
+            seq.num_computed = len(cached) * self.block_size
+            self.prefix_query_tokens += seq.total_len
+            self.prefix_hit_tokens += seq.num_computed
+
+        self._reclaim(self._blocks_for(seq.total_len) - len(seq.block_table.get_physical_blocks()))
         tokens_count = seq.block_table.get_tokens_count()
         needed_tokens = seq.total_len - tokens_count
         for _ in range(needed_tokens):
@@ -102,12 +121,66 @@ class PagedKVCacheManager:
 
     def allocate_slot_for_next_token(self, seq: Sequence) -> None:
         assert seq.block_table is not None
+        if seq.block_table.get_tokens_count() % self.block_size == 0:
+            self._reclaim(1)
         seq.block_table.append_token()
+
+    def num_available_blocks(self) -> int:
+        """Free blocks plus the cached ones that no sequence uses."""
+        evictable = self.prefix_cache.num_evictable() if self.prefix_cache is not None else 0
+        return self.allocator.get_num_free_blocks() + evictable
+
+    def has_available_block(self) -> bool:
+        return self.allocator.get_num_free_blocks() > 0 or self.num_available_blocks() > 0
+
+    def cached_tokens_if_admissible(self, seq: Sequence) -> Optional[int]:
+        """Tokens of ``seq`` the prefix cache holds, or None if the rest does not fit."""
+        cached = self._cached_prefix(seq)
+        missing = self._blocks_for(seq.total_len) - len(cached)
+        missing -= self.allocator.get_num_free_blocks()
+        if missing > 0 and (
+            self.prefix_cache is None or missing > self.prefix_cache.num_evictable(keep=cached)
+        ):
+            return None
+        return len(cached) * self.block_size
+
+    def cache_computed_blocks(self, seq: Sequence) -> None:
+        """Offer the full blocks of ``seq`` to later requests. Call once their KV is written."""
+        if self.prefix_cache is None or seq.block_table is None:
+            return
+        full_blocks = seq.num_computed // self.block_size
+        if full_blocks <= seq.num_cached_blocks:
+            return
+        digests = extend_block_digests(seq.block_digests, seq.get_token_ids(), self.block_size)
+        blocks = seq.block_table.get_physical_blocks()
+        for index in range(seq.num_cached_blocks, full_blocks):
+            self.prefix_cache.insert(digests[index], blocks[index])
+        self.prefix_cache.touch(digests[:full_blocks])
+        seq.num_cached_blocks = full_blocks
+
+    def _cached_prefix(self, seq: Sequence) -> List[int]:
+        if self.prefix_cache is None:
+            return []
+        digests = extend_block_digests(seq.block_digests, seq.get_token_ids(), self.block_size)
+        # The last token is always computed: its logits give the next one.
+        return self.prefix_cache.match(digests[:(seq.total_len - 1) // self.block_size])
+
+    def _blocks_for(self, num_tokens: int) -> int:
+        return (num_tokens + self.block_size - 1) // self.block_size
+
+    def _reclaim(self, needed_blocks: int) -> None:
+        """Evict cached blocks until ``needed_blocks`` are free, if possible."""
+        missing = needed_blocks - self.allocator.get_num_free_blocks()
+        if self.prefix_cache is not None and missing > 0:
+            self.prefix_cache.evict(missing)
 
     def free_sequence(self, seq: Sequence) -> None:
         if seq.block_table is not None:
             seq.block_table.release()
             seq.block_table = None
+        seq.num_computed = 0
+        seq.num_scheduled = 0
+        seq.num_cached_blocks = 0
 
     def build_slot_mapping(
         self,

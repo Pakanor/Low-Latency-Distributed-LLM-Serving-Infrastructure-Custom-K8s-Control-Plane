@@ -16,6 +16,9 @@ class RuntimeConfig:
     seed: int = 42
     max_batch_size: int = 8
     max_num_batched_tokens: int | None = None
+    # Most prompt tokens computed in a step that also decodes; None never splits a prompt.
+    prefill_chunk_size: int | None = 64
+    enable_prefix_cache: bool = True
 
     def __post_init__(self) -> None:
         if self.device not in {"cpu", "cuda"}:
@@ -27,6 +30,8 @@ class RuntimeConfig:
                 raise ValueError(f"{name} must be greater than zero")
         if self.max_num_batched_tokens is not None and self.max_num_batched_tokens <= 0:
             raise ValueError("max_num_batched_tokens must be greater than zero or None")
+        if self.prefill_chunk_size is not None and self.prefill_chunk_size <= 0:
+            raise ValueError("prefill_chunk_size must be greater than zero or None")
         if self.num_threads is not None and self.num_threads <= 0:
             raise ValueError("num_threads must be greater than zero or None")
 

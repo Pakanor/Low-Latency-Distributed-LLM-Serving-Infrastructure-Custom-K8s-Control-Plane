@@ -8,16 +8,32 @@ per-layer key/value states, scatters them into the paged blocks and reads the
 whole history back out of the same blocks.
 """
 
-from typing import List, Optional, Sequence as SequenceABC
+from functools import cached_property
+from typing import List, NamedTuple, Optional, Sequence as SequenceABC
 
 import torch
 import torch.nn.functional as F
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from app.memory.manager import PagedKVCacheManager
+from app.memory.manager import GatherIndex, PagedKVCacheManager
 from app.scheduler.sequence import Sequence
 
 PAGED_ATTENTION_NAME = "paged"
+
+# Query x context positions from which one attention call per sequence beats one
+# call with a mask over the whole batch (measured on a 2-core CPU).
+MIN_SPLIT_POSITIONS = 8192
+
+
+class AttentionPart(NamedTuple):
+    """Query tokens [start, end) and the context they attend to."""
+
+    start: int
+    end: int
+    index: GatherIndex
+    mask: Optional[torch.Tensor]
+    is_causal: bool
+
 
 class PagedStepContext:
     """Slot bookkeeping and attention mask for a single engine step."""
@@ -49,8 +65,6 @@ class PagedStepContext:
         self.scatter_slots = store.build_slot_mapping(
             self.sequences, self.start_positions, self.new_token_counts
         )
-        self.gather_index = store.build_gather_index(self.sequences, self.context_lens)
-
         self._mask: Optional[torch.Tensor] = None
 
     @property
@@ -60,6 +74,37 @@ class PagedStepContext:
     @property
     def num_context_tokens(self) -> int:
         return int(self.cu_context_offsets[-1])
+
+    @property
+    def last_token_indices(self) -> torch.Tensor:
+        """Flat index of the last new token of every sequence."""
+        return self.cu_seqlens[1:] - 1
+
+    @cached_property
+    def gather_index(self) -> GatherIndex:
+        return self.store.build_gather_index(self.sequences, self.context_lens)
+
+    @cached_property
+    def attention_parts(self) -> List[AttentionPart]:
+        positions = self.num_query_tokens * self.num_context_tokens
+        if len(self.sequences) > 1 and positions < MIN_SPLIT_POSITIONS:
+            mask = self.attention_mask(torch.device(self.store.device))
+            return [AttentionPart(0, self.num_query_tokens, self.gather_index, mask, False)]
+
+        parts = []
+        offsets = self.cu_seqlens.tolist()
+        for i, seq in enumerate(self.sequences):
+            start, new, context = self.start_positions[i], self.new_token_counts[i], self.context_lens[i]
+            # A whole prompt needs only SDPA's causal flag, which is faster than a
+            # mask. A single new token attends to everything before it.
+            mask = None
+            if start > 0 and new > 1:
+                mask = torch.ones(new, context, dtype=torch.bool, device=self.store.device).tril(start)
+            parts.append(AttentionPart(
+                offsets[i], offsets[i + 1], self.store.build_gather_index([seq], [context]),
+                mask, start == 0 and new > 1,
+            ))
+        return parts
 
     def position_ids(self, device: torch.device) -> torch.Tensor:
         """Flat per-token positions, restarting at every sequence boundary."""
@@ -137,20 +182,21 @@ def paged_attention_forward(
     store.scatter_layer_kv(layer_idx, new_keys, new_values, context.scatter_slots)
 
     scale = scaling if scaling is not None else module.scaling
-    context_keys = store.gather_layer_keys(layer_idx, context.gather_index)
-    context_values = store.gather_layer_values(layer_idx, context.gather_index)
-    context_keys = context_keys.unsqueeze(0).transpose(1, 2)
-    context_values = context_values.unsqueeze(0).transpose(1, 2)
-
-    attn_output = F.scaled_dot_product_attention(
-        query,
-        context_keys,
-        context_values,
-        attn_mask=context.attention_mask(query.device),
-        dropout_p=dropout,
-        scale=scale,
-        enable_gqa=context_keys.shape[1] != query.shape[1],
-    )
+    outputs = []
+    for part in context.attention_parts:
+        part_keys = store.gather_layer_keys(layer_idx, part.index).unsqueeze(0).transpose(1, 2)
+        part_values = store.gather_layer_values(layer_idx, part.index).unsqueeze(0).transpose(1, 2)
+        outputs.append(F.scaled_dot_product_attention(
+            query[:, :, part.start:part.end],
+            part_keys,
+            part_values,
+            attn_mask=part.mask,
+            dropout_p=dropout,
+            is_causal=part.is_causal,
+            scale=scale,
+            enable_gqa=part_keys.shape[1] != query.shape[1],
+        ))
+    attn_output = outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=2)
 
     return attn_output.transpose(1, 2).contiguous(), None
 
@@ -167,8 +213,12 @@ def run_paged_forward(
     model,
     context: PagedStepContext,
     input_ids: torch.Tensor,
+    last_only: bool = False,
 ) -> torch.Tensor:
-    """Run one flat forward pass whose KV lands in the paged blocks."""
+    """Run one flat forward pass whose KV lands in the paged blocks.
+
+    With ``last_only`` the logits hold one row per sequence, for its last token.
+    """
     decoder = _decoder(model)
     for layer in decoder.layers:
         layer.self_attn.paged_context = context
@@ -178,6 +228,7 @@ def run_paged_forward(
         input_ids,
         position_ids=position_ids,
         use_cache=False,
+        logits_to_keep=context.last_token_indices.to(input_ids.device) if last_only else 0,
     )
     return outputs.logits
 

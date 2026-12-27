@@ -93,8 +93,8 @@ def test_batch_size_holds_while_requests_arrive_and_finish():
 
 def test_preempted_sequence_over_budget_is_recomputed_alone():
     # Both fit in the pool alone but not together, and a sequence is preempted
-    # at 9 tokens at the earliest, which is over the budget of 8.
-    engine = _make_engine(total_blocks=4, max_num_batched_tokens=8)
+    # at 12 tokens, which is over the budget of 8.
+    engine = _make_engine(total_blocks=6, max_num_batched_tokens=8)
     steps = _record_schedules(engine)
     prompts = [[1, 2, 3, 4, 5, 6], [11, 12, 13, 14, 15, 16]]
     seqs = [engine.add_request(p, max_tokens=8) for p in prompts]
@@ -114,7 +114,7 @@ def test_preempted_sequence_over_budget_is_recomputed_alone():
     ]
     assert over_budget
     assert all(len(p) == 1 and not d for p, d in over_budget)
-    assert engine.kv_cache_manager.get_allocator().get_num_free_blocks() == 4
+    assert engine.kv_cache_manager.get_allocator().get_num_free_blocks() == 6
 
 
 def test_over_budget_recompute_is_not_starved_by_new_requests():

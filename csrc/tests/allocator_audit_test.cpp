@@ -385,6 +385,34 @@ void test_utilization_partial() {
     CHECK(u > 24.9 && u < 25.1);
 }
 
+void test_shared_prefix_block() {
+    PageAllocator alloc(4, 4, 1);
+    SequenceBlockTable first(alloc);
+    for (int i = 0; i < 4; ++i) first.append_token();
+    const int shared = first.get_physical_blocks()[0];
+
+    SequenceBlockTable second(alloc);
+    second.append_shared_block(shared);
+    CHECK_EQ(second.get_tokens_count(), size_t{4});
+    CHECK_EQ(alloc.get_ref_count(shared), 2);
+    second.append_token();
+    CHECK(second.get_physical_blocks()[1] != shared);
+
+    // Only after full blocks, and only a live block; a failure changes nothing.
+    CHECK_THROWS_AS(second.append_shared_block(shared), std::logic_error);
+    CHECK_THROWS_AS(first.append_shared_block(3), std::runtime_error);
+    CHECK_THROWS_AS(first.append_shared_block(4), std::out_of_range);
+    CHECK_EQ(first.get_physical_blocks().size(), size_t{1});
+    CHECK_EQ(alloc.get_ref_count(shared), 2);
+
+    first.release();
+    CHECK_EQ(alloc.get_ref_count(shared), 1);
+    CHECK_EQ(alloc.get_num_free_blocks(), size_t{2});
+    second.release();
+    CHECK_EQ(alloc.get_ref_count(shared), 0);
+    CHECK_EQ(alloc.get_num_free_blocks(), size_t{4});
+}
+
 } // namespace
 
 int main() {
@@ -406,6 +434,7 @@ int main() {
         {"b2_release_reports_error_after_freeing_everything", test_b2_release_reports_error_after_freeing_everything},
         {"b2_table_rejects_unallocated_blocks", test_b2_table_rejects_unallocated_blocks},
         {"b3_stale_table_release_after_free", test_b3_stale_table_release_after_free},
+        {"shared_prefix_block", test_shared_prefix_block},
     };
 
     for (const auto& t : tests) run_test(t);
