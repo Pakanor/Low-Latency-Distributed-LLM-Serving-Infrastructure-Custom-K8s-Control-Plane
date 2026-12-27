@@ -46,6 +46,7 @@ def _admit(prompt_tokens: List[int], max_tokens: int) -> Sequence:
             prompt_token_ids=prompt_tokens,
             max_tokens=max_tokens,
             deadline=deadline,
+            eos_token_id=getattr(tokenizer, "eos_token_id", None),
         )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

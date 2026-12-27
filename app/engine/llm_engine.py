@@ -49,6 +49,7 @@ class LLMEngine:
         prompt_token_ids: List[int],
         max_tokens: int = 128,
         deadline: Optional[float] = None,
+        eos_token_id: Optional[int] = None,
     ) -> Sequence:
         with self._seq_counter_lock:
             self.seq_counter += 1
@@ -58,6 +59,7 @@ class LLMEngine:
             prompt_token_ids=prompt_token_ids,
             max_tokens=max_tokens,
             deadline=deadline,
+            eos_token_id=eos_token_id,
         )
         with self._scheduler_lock:
             self.scheduler.add_sequence(seq)
