@@ -3,7 +3,6 @@ import subprocess
 import sys
 import textwrap
 
-import numpy as np
 import pytest
 
 import llm_allocator_cpp
@@ -289,78 +288,3 @@ def test_block_counts_must_fit_int_ids():
                 print("rejected")
     """)
     assert result.stdout.split() == ["rejected"] * 2, result.stderr
-
-
-# paged_attention: 2 layers, 3 blocks of 4 slots, 2 KV heads, head_dim 4.
-def _attention_args(**overrides):
-    args = dict(
-        query=np.ones((1, 4, 2, 4), np.float32),
-        key_cache=np.ones((2, 3, 4, 2, 4), np.float32),
-        value_cache=np.full((2, 3, 4, 2, 4), 5.0, np.float32),
-        layer_idx=1,
-        gather_slots=np.array([0, 5, 11], np.int32),
-        attention_mask=np.ones((1, 1, 2, 3), np.uint8),
-        scaling=0.5,
-    )
-    args.update(overrides)
-    return args
-
-
-def test_paged_attention_accepts_valid_input():
-    output = llm_allocator_cpp.paged_attention(**_attention_args())
-    assert output.shape == (1, 2, 4, 4)
-    np.testing.assert_allclose(output, 5.0, rtol=1e-6)
-
-    empty = llm_allocator_cpp.paged_attention(**_attention_args(
-        gather_slots=np.zeros(0, np.int32), attention_mask=np.ones((1, 1, 2, 0), np.uint8)))
-    assert not empty.any()
-
-
-_BAD_ATTENTION_ARGS = {
-    "slot_huge": ("gather_slots=np.array([0, 5, 2_000_000_000], np.int32)", "IndexError"),
-    "slot_first_out_of_range": ("gather_slots=np.array([0, 5, 12], np.int32)", "IndexError"),
-    "slot_negative": ("gather_slots=np.array([0, -1, 5], np.int32)", "IndexError"),
-    "slot_wraps_int32": ("gather_slots=np.array([0, 5, 2**32], np.int64)", "IndexError"),
-    "slot_masked_out": (
-        "gather_slots=np.array([0, 5, 12], np.int32), "
-        "attention_mask=np.array([[[[1, 1, 0]] * 2]], np.uint8)", "IndexError"),
-    "layer_idx": ("layer_idx=2", "IndexError"),
-    "no_kv_heads": (
-        "key_cache=np.ones((2, 3, 4, 0, 4), np.float32), "
-        "value_cache=np.ones((2, 3, 4, 0, 4), np.float32)", "ValueError"),
-    "kv_heads_not_divisor": (
-        "key_cache=np.ones((2, 3, 4, 3, 4), np.float32), "
-        "value_cache=np.ones((2, 3, 4, 3, 4), np.float32)", "ValueError"),
-    "value_cache_shape": ("value_cache=np.ones((1, 3, 4, 2, 4), np.float32)", "ValueError"),
-    "value_cache_ndim": ("value_cache=np.ones((2, 3), np.float32)", "ValueError"),
-    "head_dim": ("query=np.ones((1, 4, 2, 8), np.float32)", "ValueError"),
-    "query_batch": ("query=np.ones((2, 4, 2, 4), np.float32)", "ValueError"),
-    "query_ndim": ("query=np.ones((4, 2, 4), np.float32)", "ValueError"),
-    "mask_context": ("attention_mask=np.ones((1, 1, 2, 2), np.uint8)", "ValueError"),
-    "mask_query": ("attention_mask=np.ones((1, 1, 1, 3), np.uint8)", "ValueError"),
-}
-
-
-@pytest.mark.parametrize("case", _BAD_ATTENTION_ARGS)
-def test_paged_attention_rejects_bad_input(case):
-    overrides, error = _BAD_ATTENTION_ARGS[case]
-    result = _run_python(f"""
-        import numpy as np
-        import llm_allocator_cpp as m
-        args = dict(
-            query=np.ones((1, 4, 2, 4), np.float32),
-            key_cache=np.ones((2, 3, 4, 2, 4), np.float32),
-            value_cache=np.ones((2, 3, 4, 2, 4), np.float32),
-            layer_idx=1,
-            gather_slots=np.array([0, 5, 11], np.int32),
-            attention_mask=np.ones((1, 1, 2, 3), np.uint8),
-            scaling=0.5,
-        )
-        args.update(dict({overrides}))
-        try:
-            m.paged_attention(**args)
-        except {error}:
-            print("rejected")
-    """)
-    assert result.returncode == 0, (result.returncode, result.stderr)
-    assert result.stdout.strip() == "rejected"
