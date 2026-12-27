@@ -47,7 +47,6 @@ class Scheduler:
 
         self.waiting: List[Sequence] = []
         self.running: List[Sequence] = []
-        self.swapped: List[Sequence] = []
 
     def add_sequence(self, seq: Sequence) -> None:
         if self.max_model_len is not None and seq.total_len + seq.max_tokens > self.max_model_len:
@@ -73,7 +72,7 @@ class Scheduler:
         self.waiting.append(seq)
 
     def has_unfinished_sequences(self) -> bool:
-        return bool(self.waiting or self.running or self.swapped)
+        return bool(self.waiting or self.running)
 
     def _allocate_prefix(self, seq: Sequence) -> None:
         if self.kv_cache_manager is not None:
@@ -186,8 +185,6 @@ class Scheduler:
             self.running.remove(seq)
         if seq in self.waiting:
             self.waiting.remove(seq)
-        if seq in self.swapped:
-            self.swapped.remove(seq)
 
     def is_full(self) -> bool:
         if self.allocator is None:

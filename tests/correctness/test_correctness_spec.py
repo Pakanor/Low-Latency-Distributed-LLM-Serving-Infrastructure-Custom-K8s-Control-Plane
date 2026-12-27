@@ -48,7 +48,6 @@ def _run_engine(model, prompt_ids, max_tokens, block_size, total_blocks, batch=8
         block_size=block_size,
         dtype=torch.float32,
         device="cpu",
-        total_cpu_blocks=max(1, min(16, total_blocks)),
     )
     sch = Scheduler(
         kv_cache_manager=mgr,
@@ -243,7 +242,7 @@ def test_preemption_preserves_output_equivalence(model_tok):
     from app.scheduler.scheduler import Scheduler
 
     mgr = PagedKVCacheManager.from_model_config(
-        model.config, total_blocks=3, block_size=8, dtype=torch.float32, device="cpu", total_cpu_blocks=1
+        model.config, total_blocks=3, block_size=8, dtype=torch.float32, device="cpu"
     )
     sch = Scheduler(
         kv_cache_manager=mgr, max_batch_size=2, max_num_batched_tokens=64, block_size=8,

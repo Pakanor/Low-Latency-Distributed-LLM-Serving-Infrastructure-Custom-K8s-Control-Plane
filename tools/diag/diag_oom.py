@@ -30,7 +30,7 @@ class DummyModel:
     def forward(self, *a, **k): return self.__call__(*a, **k)
 
 # very small pool: 2 blocks, block_size 4 => max 8 tokens total
-mgr = PagedKVCacheManager(total_blocks=2, block_size=4, num_heads=2, head_dim=8, total_cpu_blocks=0, dtype=torch.float32, num_layers=2, device="cpu")
+mgr = PagedKVCacheManager(total_blocks=2, block_size=4, num_heads=2, head_dim=8, dtype=torch.float32, num_layers=2, device="cpu")
 sched = Scheduler(kv_cache_manager=mgr, max_batch_size=4, max_num_batched_tokens=32, block_size=4, allocator=mgr.get_allocator(), max_model_len=64)
 engine = LLMEngine(kv_cache_manager=mgr, scheduler=sched, model=DummyModel())
 try:
@@ -47,7 +47,7 @@ except Exception as e:
     print("step_err", type(e), e)
 
 # now try to overcommit: request needing more blocks than pool
-mgr2 = PagedKVCacheManager(total_blocks=2, block_size=4, num_heads=2, head_dim=8, total_cpu_blocks=0, dtype=torch.float32, num_layers=2, device="cpu")
+mgr2 = PagedKVCacheManager(total_blocks=2, block_size=4, num_heads=2, head_dim=8, dtype=torch.float32, num_layers=2, device="cpu")
 sched2 = Scheduler(kv_cache_manager=mgr2, max_batch_size=4, max_num_batched_tokens=64, block_size=4, allocator=mgr2.get_allocator(), max_model_len=64)
 engine2 = LLMEngine(kv_cache_manager=mgr2, scheduler=sched2, model=DummyModel())
 try:

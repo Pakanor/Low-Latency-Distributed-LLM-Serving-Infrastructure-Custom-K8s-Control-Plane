@@ -14,7 +14,6 @@ def run(length, warmup=2, iters=10):
         block_size=block_size,
         num_heads=num_heads,
         head_dim=head_dim,
-        total_cpu_blocks=0,
         dtype=torch.float32,
         num_layers=num_layers,
         device="cpu",

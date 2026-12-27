@@ -221,7 +221,7 @@ public:
 class PagedStore final : public Store {
 public:
     PagedStore(size_t pool_tokens, size_t block)
-        : block_(block), alloc_(pool_tokens / block, block, kBytesPerToken, 0) {
+        : block_(block), alloc_(pool_tokens / block, block, kBytesPerToken) {
         check(pool_tokens % block == 0, "pool is a whole number of blocks");
     }
     size_t initial_need(size_t tokens, size_t) const override {

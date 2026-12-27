@@ -318,7 +318,6 @@ class PagedDriver:
             model.config,
             total_blocks=needed * POOL_FACTOR,
             block_size=block_size,
-            total_cpu_blocks=0,
             dtype=torch.float32,
             device="cpu",
         )

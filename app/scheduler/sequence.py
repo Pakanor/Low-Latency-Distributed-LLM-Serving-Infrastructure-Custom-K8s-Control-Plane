@@ -9,7 +9,6 @@ import torch
 class SequenceStatus(Enum):
     WAITING = "WAITING"
     RUNNING = "RUNNING"
-    SWAPPED = "SWAPPED"
     FINISHED = "FINISHED"
 
 

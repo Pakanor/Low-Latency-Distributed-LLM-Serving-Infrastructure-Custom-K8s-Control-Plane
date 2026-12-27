@@ -314,7 +314,6 @@ class PagedEngine(_SchedulerEngineBase):
             block_size=block_size,
             dtype=next(model.parameters()).dtype,
             device=next(model.parameters()).device,
-            total_cpu_blocks=max(1, min(32, total_blocks)),
         )
         self.scheduler = Scheduler(
             kv_cache_manager=self.kv_cache_manager,
@@ -361,7 +360,6 @@ class ContiguousReservedEngine(_SchedulerEngineBase):
             block_size=block_size,
             dtype=next(model.parameters()).dtype,
             device=next(model.parameters()).device,
-            total_cpu_blocks=max(1, min(32, total_blocks)),
         )
         self.scheduler = Scheduler(
             kv_cache_manager=self.kv_cache_manager,

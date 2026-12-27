@@ -179,8 +179,7 @@ struct RealSut {
     static constexpr const char* kName = "page_allocator";
     using Table = llm_infra::SequenceBlockTable;
     llm_infra::PageAllocator a;
-    // No host swap pool: it is not part of the measured paths and costs memory.
-    RealSut(size_t blocks, size_t tpb) : a(blocks, tpb, 1, 0) {}
+    RealSut(size_t blocks, size_t tpb) : a(blocks, tpb, 1) {}
 };
 struct QueueSut {
     static constexpr const char* kName = "mini_queue";

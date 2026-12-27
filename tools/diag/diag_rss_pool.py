@@ -13,7 +13,7 @@ total_blocks = 256  # preallocated pool
 mgr = PagedKVCacheManager(
     total_blocks=total_blocks, block_size=block_size,
     num_heads=num_heads, head_dim=head_dim,
-    total_cpu_blocks=0, dtype=torch.float32, num_layers=num_layers, device="cpu",
+    dtype=torch.float32, num_layers=num_layers, device="cpu",
 )
 print("rss_after_pool_alloc", rss())
 print("pool_bytes", mgr.key_cache.nelement()*mgr.key_cache.element_size()*2)

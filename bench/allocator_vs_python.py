@@ -13,7 +13,7 @@ made from C++ (see csrc/benchmarks/allocator_latency_bench.cpp), and nothing abo
 memory savings, which come from paging and not from the language.
 
 Single-threaded and uncontended. The pure-Python version covers only alloc, free,
-refcounts and append; it has no swap support.
+refcounts and append.
 """
 from __future__ import annotations
 
@@ -287,8 +287,7 @@ def main() -> int:
         print("*** WARNING: machine is not idle; treat these numbers as a smoke test. ***", file=sys.stderr)
 
     impls = {
-        # total_cpu_blocks=0: no host swap pool, it is not used here.
-        "cpp_pybind11": (ext.PageAllocator(args.pool, TOKENS_PER_BLOCK, 1, 0), ext.SequenceBlockTable),
+        "cpp_pybind11": (ext.PageAllocator(args.pool, TOKENS_PER_BLOCK, 1), ext.SequenceBlockTable),
         "python": (PyAllocator(args.pool, TOKENS_PER_BLOCK), PyTable),
         "python_lock": (PyLockedAllocator(args.pool, TOKENS_PER_BLOCK), PyTable),
     }

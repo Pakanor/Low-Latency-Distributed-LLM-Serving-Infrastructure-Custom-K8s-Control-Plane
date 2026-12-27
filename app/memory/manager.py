@@ -16,7 +16,6 @@ class PagedKVCacheManager:
         config,
         total_blocks: int,
         block_size: int,
-        total_cpu_blocks: int = 32,
         dtype: torch.dtype = torch.float32,
         device: Optional[Union[str, torch.device]] = None,
         strategy: Optional[KVCacheMemoryStrategy] = None,
@@ -31,7 +30,6 @@ class PagedKVCacheManager:
             block_size=block_size,
             num_heads=num_kv_heads,
             head_dim=head_dim,
-            total_cpu_blocks=total_cpu_blocks,
             dtype=dtype,
             num_layers=config.num_hidden_layers,
             device=device,
@@ -44,7 +42,6 @@ class PagedKVCacheManager:
         block_size: int,
         num_heads: int,
         head_dim: int,
-        total_cpu_blocks: int = 32,
         dtype: torch.dtype = torch.float32,
         num_layers: int = 1,
         device: Optional[Union[str, torch.device]] = None,
@@ -65,7 +62,7 @@ class PagedKVCacheManager:
 
         bytes_per_token = num_layers * num_heads * head_dim * dtype.itemsize * 2
         self.allocator = llm_allocator_cpp.PageAllocator(
-            total_blocks, block_size, bytes_per_token, total_cpu_blocks
+            total_blocks, block_size, bytes_per_token
         )
 
         self.key_cache, self.value_cache = self.strategy.allocate_cache(

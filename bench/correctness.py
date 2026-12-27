@@ -139,7 +139,6 @@ def paged_generate_tokens(model, input_ids: list[int], out_len: int, block_size:
         block_size=block_size,
         dtype=torch.float32,
         device="cpu",
-        total_cpu_blocks=max(1, min(32, total_blocks)),
     )
     sch = Scheduler(
         kv_cache_manager=mgr,
@@ -189,7 +188,6 @@ def paged_greedy_logits_steps(model, input_ids: list[int], steps: int, block_siz
         block_size=block_size,
         dtype=torch.float32,
         device="cpu",
-        total_cpu_blocks=max(1, min(32, total_blocks)),
     )
     sch = Scheduler(
         kv_cache_manager=mgr,
@@ -261,7 +259,6 @@ def iter_paged_teacher_forced_logits(model, input_ids, ref_tokens, steps, block_
     mgr = PagedKVCacheManager.from_model_config(
         model.config, total_blocks=total_blocks, block_size=block_size,
         dtype=torch.float32, device="cpu",
-        total_cpu_blocks=max(1, min(32, total_blocks)),
     )
     sch = Scheduler(kv_cache_manager=mgr, max_batch_size=1,
                     max_num_batched_tokens=max_model_len, block_size=block_size,
@@ -511,7 +508,6 @@ def run_batch_cases(model_name, prompts, block_sizes, out_len, max_model_len, ba
                     block_size=bs,
                     dtype=torch.float32,
                     device="cpu",
-                    total_cpu_blocks=max(1, min(32, tb)),
                 )
                 sch = Scheduler(
                     kv_cache_manager=mgr,
@@ -592,7 +588,6 @@ def run_preemption_cases(model_name, prompts, block_sizes, out_len, max_model_le
             block_size=block_size,
             dtype=torch.float32,
             device="cpu",
-            total_cpu_blocks=max(2, total_blocks),
         )
         sch = Scheduler(
             kv_cache_manager=mgr,

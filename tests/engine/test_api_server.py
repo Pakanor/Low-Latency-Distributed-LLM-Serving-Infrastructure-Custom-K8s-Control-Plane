@@ -62,7 +62,7 @@ def test_completions_rejects_when_kv_full():
     # occupied, so is_full() returns True regardless of the real manager.
     import llm_allocator_cpp
 
-    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16, 0)
+    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16)
     tiny.allocate_block()
     engine.scheduler.allocator = tiny
     assert engine.scheduler.is_full() is True
@@ -80,7 +80,7 @@ def test_generate_rejects_when_kv_full():
     engine, manager = _build_engine()
     import llm_allocator_cpp
 
-    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16, 0)
+    tiny = llm_allocator_cpp.PageAllocator(1, 4, 16)
     tiny.allocate_block()
     engine.scheduler.allocator = tiny
     assert engine.scheduler.is_full() is True
