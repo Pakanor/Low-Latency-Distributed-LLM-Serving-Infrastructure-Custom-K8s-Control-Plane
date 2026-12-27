@@ -52,6 +52,11 @@ class Scheduler:
                 f"Sequence {seq.seq_id} exceeds max_model_len: "
                 f"prompt+max_tokens ({seq.total_len + seq.max_tokens}) > {self.max_model_len}"
             )
+        if seq.total_len > self.max_num_batched_tokens:
+            raise ValueError(
+                f"Sequence {seq.seq_id} exceeds max_num_batched_tokens: "
+                f"prompt ({seq.total_len}) > {self.max_num_batched_tokens}"
+            )
         total_blocks = self.allocator.get_total_blocks()
         required_blocks = (
             seq.total_len + seq.max_tokens + self.block_size - 1
@@ -123,8 +128,20 @@ class Scheduler:
 
         i = 0
         while i < len(self.waiting):
+            if len(self.running) >= self.max_batch_size:
+                ignored.extend(self.waiting[i:])
+                break
+
             seq = self.waiting[i]
             seq_len = seq.total_len
+            # Only a preempted sequence can outgrow the token budget. It is
+            # recomputed alone, and nothing behind it is admitted meanwhile:
+            # the running sequences then drain, so its turn always comes.
+            over_budget = seq_len > self.max_num_batched_tokens
+            if over_budget and (scheduled_decodes or scheduled_prefills):
+                ignored.extend(self.waiting[i:])
+                break
+
             needed_blocks = (seq_len + self.block_size - 1) // self.block_size
 
             if needed_blocks > self.allocator.get_num_free_blocks():
@@ -132,7 +149,7 @@ class Scheduler:
                 i += 1
                 continue
 
-            if current_batch_tokens + seq_len > self.max_num_batched_tokens:
+            if not over_budget and current_batch_tokens + seq_len > self.max_num_batched_tokens:
                 ignored.append(seq)
                 i += 1
                 continue
