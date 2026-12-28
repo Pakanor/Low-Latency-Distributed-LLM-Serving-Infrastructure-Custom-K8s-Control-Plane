@@ -2,14 +2,14 @@ accelerate==1.15.0
 annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.15.1
-certifi==2026.7.22
+certifi==2026.11.20
 charset-normalizer==3.5.1
 click==8.5.0
 cuda-bindings==13.3.1
 cuda-pathfinder==1.6.1
 cuda-toolkit==13.0.3.0
 fastapi==0.141.1
-filelock==3.32.3
+filelock==4.7.0
 fsspec==2026.7.0
 h11==0.16.0
 hf-xet==1.6.0
@@ -55,7 +55,7 @@ regex==2026.9.10
 requests==2.34.2
 rich==15.0.0
 safetensors==0.8.0
-setuptools==83.0.0
+setuptools==84.2.1
 shellingham==1.5.4
 sortedcontainers==2.4.0
 sse-starlette==3.4.11
