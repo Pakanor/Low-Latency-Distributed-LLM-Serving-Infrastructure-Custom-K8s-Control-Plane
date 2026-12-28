@@ -38,6 +38,10 @@ class Sequence:
         self.output_token_ids: List[int] = []
         self.status = SequenceStatus.WAITING
         self.created_time = time.time()
+        # time.monotonic() values for the latency metrics.
+        self.created_at = time.monotonic()
+        self.scheduled_at: Optional[float] = None
+        self.last_token_at: Optional[float] = None
         self.max_tokens = max_tokens
         self.eos_token_id = eos_token_id
         if eos_token_id is None:

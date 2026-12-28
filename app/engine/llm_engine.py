@@ -8,6 +8,7 @@ from app.scheduler.sequence import Sequence, SequenceStatus
 from app.scheduler.scheduler import Scheduler
 from app.memory.manager import PagedKVCacheManager
 from app.model.client import K8sModelClient
+from app.engine.metrics import EngineMetrics
 from app.engine.sampling import sample_token
 from app.model.paged_attention import (
     PagedStepContext,
@@ -34,6 +35,7 @@ class LLMEngine:
         self.scheduler = scheduler
         self.model_client = model_client
         self.model = model
+        self.metrics = EngineMetrics()
         self.seq_counter = 0
         self._seq_counter_lock = threading.Lock()
         self._scheduler_lock = threading.Lock()
@@ -89,10 +91,10 @@ class LLMEngine:
             for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
                 # Deadline first: a handler that times out also sets abandon_requested.
                 if seq.deadline is not None and now >= seq.deadline:
-                    self.scheduler.free_sequence(seq, reason="timeout")
+                    self._free(seq, "timeout")
                     freed.append(seq)
                 elif seq.abandon_requested:
-                    self.scheduler.free_sequence(seq)
+                    self._free(seq)
                     freed.append(seq)
             return freed
 
@@ -223,7 +225,7 @@ class LLMEngine:
             try:
                 self.kv_cache_manager.cache_computed_blocks(seq)
                 if seq.num_computed == seq.total_len:  # otherwise more of the prompt is left
-                    seq.append_token(self._pick_token(row, seq))
+                    self._append_token(seq, self._pick_token(row, seq))
             except Exception:
                 failed.extend(self._log_failed(seq))
         return failed
@@ -233,10 +235,18 @@ class LLMEngine:
         for seq, tokens in zip(sequences, self._group_inputs(sequences)[0]):
             try:
                 token, _ = self._local_generate_step(seq.seq_id, tokens, is_prefill=is_prefill, seq=seq)
-                seq.append_token(token)
+                self._append_token(seq, token)
             except Exception:
                 failed.extend(self._log_failed(seq))
         return failed
+
+    def _append_token(self, seq: Sequence, token_id: int) -> None:
+        seq.append_token(token_id)
+        self.metrics.on_token(seq)
+
+    def _free(self, seq: Sequence, reason: str = "abort") -> None:
+        self.scheduler.free_sequence(seq, reason)
+        self.metrics.on_finished(seq)
 
     @staticmethod
     def _log_failed(seq: Sequence) -> List[Sequence]:
@@ -256,6 +266,8 @@ class LLMEngine:
             decodes = outputs.scheduled_decodes
             failed: List[Sequence] = list(outputs.failed_sequences)
             all_active_seqs = failed + prefills + decodes
+            for seq in prefills:
+                self.metrics.on_scheduled(seq)
 
             if not all_active_seqs:
                 return {"finished": [], "running": []}
@@ -266,13 +278,13 @@ class LLMEngine:
 
         with self._scheduler_lock:
             for seq in failed:
-                self.scheduler.free_sequence(seq, "error")
+                seq.finish("error")  # freed below, with the other finished ones
 
             finished = [s for s in all_active_seqs if s.status == SequenceStatus.FINISHED]
             running = [s for s in all_active_seqs if s.status == SequenceStatus.RUNNING]
 
             for seq in finished:
-                self.scheduler.free_sequence(seq)
+                self._free(seq)
 
             if self.update_event is not None:
                 self.update_event.set()

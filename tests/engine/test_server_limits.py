@@ -93,7 +93,8 @@ def _metrics(client):
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
     assert response.text.endswith("\n")
-    lines = response.text.splitlines()
+    # The histograms have their own tests, in test_engine_metrics.py.
+    lines = [line for line in response.text.splitlines() if "llm_" not in line]
     assert len(lines) % 3 == 0
     metrics = {}
     for help_line, type_line, sample in zip(lines[::3], lines[1::3], lines[2::3]):

@@ -55,6 +55,7 @@ def _admit(
     if engine is None or tokenizer is None:
         raise HTTPException(status_code=503, detail="LLM Engine is not initialized")
     if engine.scheduler.is_full():
+        engine.metrics.rejected.labels("full").inc()
         raise HTTPException(
             status_code=503,
             detail="KV cache is full; wait for running requests to finish and retry.",
@@ -71,6 +72,7 @@ def _admit(
             seed=seed,
         )
     except ValueError as exc:
+        engine.metrics.rejected.labels("invalid").inc()
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     sequence_events[sequence.seq_id] = asyncio.Event()
     step_event.set()
@@ -377,4 +379,6 @@ async def metrics():
         f"# HELP {name} {description}\n# TYPE {name} {kind}\n{name} {value}\n"
         for name, kind, description, value in samples
     )
+    if engine is not None:
+        text += engine.metrics.render()
     return PlainTextResponse(text, media_type="text/plain; version=0.0.4")
