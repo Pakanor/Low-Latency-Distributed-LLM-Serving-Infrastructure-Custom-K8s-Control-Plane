@@ -114,7 +114,7 @@ def _stream_across_sigterm(shutdown_timeout, max_tokens):
                         if len(events) == 1:
                             process.send_signal(signal.SIGTERM)
             except OSError:
-                pass  # the server cut the stream
+                pass
         _, log = process.communicate(timeout=30)
         return events, log
     finally:

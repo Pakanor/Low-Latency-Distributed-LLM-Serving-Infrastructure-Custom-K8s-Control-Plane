@@ -118,7 +118,6 @@ async function ask(text) {
     button.textContent = "Send";
   }
   if (!answer) {
-    // Nothing to build on: leave the question out of the next prompt.
     messages.pop();
     reply.remove();
     return;
@@ -137,7 +136,6 @@ document.getElementById("form").addEventListener("submit", (event) => {
   ask(text);
 });
 
-// While a reply runs the button means Stop, also with an empty field.
 button.addEventListener("click", (event) => {
   if (running) { event.preventDefault(); running.abort(); }
 });

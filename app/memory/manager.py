@@ -81,7 +81,6 @@ class PagedKVCacheManager:
         )
 
         self.prefix_cache = PrefixCache(self.allocator) if enable_prefix_cache else None
-        # Prompt tokens looked up in the prefix cache and found there.
         self.prefix_query_tokens = 0
         self.prefix_hit_tokens = 0
 
@@ -169,7 +168,6 @@ class PagedKVCacheManager:
         return (num_tokens + self.block_size - 1) // self.block_size
 
     def _reclaim(self, needed_blocks: int) -> None:
-        """Evict cached blocks until ``needed_blocks`` are free, if possible."""
         missing = needed_blocks - self.allocator.get_num_free_blocks()
         if self.prefix_cache is not None and missing > 0:
             self.prefix_cache.evict(missing)

@@ -81,8 +81,6 @@ async def serve(app):
 
 
 def with_router(engines, scenario, dead=0, config=RouterConfig(poll_seconds=60)):
-    """Run scenario(client, router) with a router in front of the engines."""
-
     async def run():
         async with asyncio.timeout(20):
             fakes = [make() for make in engines]

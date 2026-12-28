@@ -44,7 +44,6 @@ spec:
           value: {{ .Values.engine.kvBudgetMib | quote }}
         - name: LLM_MAX_MODEL_LEN
           value: {{ .Values.engine.maxModelLen | quote }}
-        # Without this torch starts one thread per host core.
         - name: LLM_NUM_THREADS
           value: {{ .Values.engine.threads | quote }}
         - name: LLM_SHUTDOWN_TIMEOUT
@@ -109,7 +108,6 @@ kind: PersistentVolumeClaim
 metadata:
   name: hf-model-cache-pvc
   annotations:
-    # The downloaded model outlives an uninstall.
     helm.sh/resource-policy: keep
 spec:
   accessModes:

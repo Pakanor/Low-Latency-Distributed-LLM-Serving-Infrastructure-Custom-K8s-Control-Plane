@@ -33,7 +33,6 @@ HOP_BY_HOP = {
 @dataclass(frozen=True)
 class RouterConfig:
     poll_seconds: float = 1.0
-    # Older metrics count as missing.
     stale_seconds: float = 5.0
     # Requests one engine runs at once (its max_batch_size).
     capacity: int = 8
@@ -206,7 +205,6 @@ def _error(status: int, detail: str) -> Response:
 
 
 async def _read_body(request: Request) -> Optional[bytes]:
-    """The request body, or None if it is too large."""
     body = bytearray()
     async for chunk in request.stream():
         body += chunk

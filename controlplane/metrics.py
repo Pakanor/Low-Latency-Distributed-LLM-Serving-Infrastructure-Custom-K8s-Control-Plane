@@ -27,8 +27,6 @@ def parse(text: str) -> dict[str, float]:
 
 @dataclass(frozen=True)
 class EngineMetrics:
-    """None means that the engine did not report the value."""
-
     free_ratio: Optional[float] = None
     active: Optional[float] = None
     waiting: Optional[float] = None
@@ -49,7 +47,6 @@ class EngineMetrics:
 
 
 async def fetch(client: httpx.AsyncClient, url: str) -> Optional[EngineMetrics]:
-    """The replica's metrics, or None if it did not answer."""
     try:
         response = await client.get(f"{url}/metrics", timeout=2.0)
         response.raise_for_status()

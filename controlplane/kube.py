@@ -40,7 +40,6 @@ class KubeApi:
         self._namespace = namespace
 
     async def ready_urls(self, service: str) -> list[str]:
-        """Base URLs of the service's ready pods."""
         response = await self._client.get(
             f"/apis/discovery.k8s.io/v1/namespaces/{self._namespace}/endpointslices",
             params={"labelSelector": f"kubernetes.io/service-name={service}"},

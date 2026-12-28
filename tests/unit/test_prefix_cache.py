@@ -15,7 +15,7 @@ def _cached(allocator, tokens):
     blocks = allocator.allocate_blocks(len(digests))
     for digest, block in zip(digests, blocks):
         cache.insert(digest, block)
-        allocator.free_block(block)  # the sequence is done with it
+        allocator.free_block(block)
     cache.touch(digests)
     return cache, digests, blocks
 

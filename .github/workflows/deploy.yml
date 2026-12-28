@@ -52,7 +52,6 @@ jobs:
           tags: llm-controlplane:dev
           load: true
 
-      # Fails on critical vulnerabilities that already have a fix.
       - name: Scan the engine
         uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
         with:

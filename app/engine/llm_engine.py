@@ -208,7 +208,6 @@ class LLMEngine:
             return run_paged_forward(self.model, context, flat_input, last_only=True)[0]
 
     def _run_group(self, sequences: List[Sequence], is_prefill: bool) -> List[Sequence]:
-        """Run the scheduled tokens and append the new ones. Returns the failed sequences."""
         if self.model is None or not callable(getattr(self.model, "forward", None)):
             return self._run_remote(sequences, is_prefill)
         try:
@@ -278,7 +277,7 @@ class LLMEngine:
 
         with self._scheduler_lock:
             for seq in failed:
-                seq.finish("error")  # freed below, with the other finished ones
+                seq.finish("error")
 
             finished = [s for s in all_active_seqs if s.status == SequenceStatus.FINISHED]
             running = [s for s in all_active_seqs if s.status == SequenceStatus.RUNNING]

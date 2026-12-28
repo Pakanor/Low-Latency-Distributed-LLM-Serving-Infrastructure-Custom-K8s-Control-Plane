@@ -54,10 +54,8 @@ class Sequence:
         # how many of them that step computes.
         self.num_computed = 0
         self.num_scheduled = 0
-        # Prefix digests of the full blocks, see PrefixCache.
         self.block_digests: List[bytes] = []
         self.num_cached_blocks = 0
-        # Scheduler bookkeeping.
         self.arrival = 0
         self.times_bypassed = 0
         self.allocation_failures = 0

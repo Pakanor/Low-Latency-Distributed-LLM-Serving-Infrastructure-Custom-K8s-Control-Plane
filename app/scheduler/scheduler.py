@@ -49,7 +49,6 @@ class Scheduler:
         if prefill_chunk_size is not None and prefill_chunk_size <= 0:
             raise ValueError("prefill_chunk_size must be greater than zero or None")
         self.max_batch_size = max_batch_size
-        # Most prompt tokens computed in a step that also decodes. None: whole prompts only.
         self.prefill_chunk_size = prefill_chunk_size
         self.max_bypasses = max_bypasses
         self._arrivals = 0

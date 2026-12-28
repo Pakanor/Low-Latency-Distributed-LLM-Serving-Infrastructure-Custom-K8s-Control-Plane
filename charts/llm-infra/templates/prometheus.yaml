@@ -52,7 +52,6 @@ spec:
       labels:
         app: llm-prometheus
       annotations:
-        # Restart when the configuration changes.
         checksum/config: {{ tpl (.Files.Get "files/prometheus.yml") . | sha256sum }}
     spec:
       serviceAccountName: llm-prometheus

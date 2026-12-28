@@ -80,7 +80,6 @@ def _admit(
 
 
 def _release(sequence: Sequence) -> None:
-    """Forget a request's event, and have the engine free it if it is still active."""
     sequence_events.pop(sequence.seq_id, None)
     if not sequence.is_finished():
         sequence.abandon_requested = True

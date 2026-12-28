@@ -25,7 +25,6 @@ class ScalingConfig:
     # Consecutive samples needed: 15 s of pressure, 5 min of quiet.
     up_samples: int = 3
     down_samples: int = 60
-    # Time since the last change in either direction.
     up_cooldown_seconds: float = 60.0
     down_cooldown_seconds: float = 300.0
 
@@ -93,7 +92,6 @@ def decide(
         state = replace(state, pressure=0, quiet=0)
 
     since_change = float("inf") if state.last_change is None else now - state.last_change
-    # While a pod is still starting, more capacity is already on its way.
     starting = len(samples) < current
     if (
         state.pressure >= config.up_samples

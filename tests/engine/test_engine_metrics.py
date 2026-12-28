@@ -95,7 +95,6 @@ def test_preemption_counts_as_a_gap_and_not_as_a_new_request(clock):
     assert value(engine, "llm_time_to_first_token_seconds_count") == 2
     assert value(engine, "llm_inter_token_seconds_count") == 14
     assert value(engine, "llm_prompt_tokens_total") == 12
-    # The preempted one waited longer than a step.
     assert value(engine, "llm_inter_token_seconds_sum") > 14
 
 
@@ -115,7 +114,6 @@ def test_every_end_is_counted_once_with_its_reason(clock, monkeypatch):
 
     ends = {r: value(engine, "llm_requests_finished_total", reason=r) for r in metrics_module.FINISH_REASONS}
     assert ends == {"timeout": 1, "abort": 1, "error": 1, "stop": 0, "length": 0}
-    # Only completed requests have a meaningful duration.
     assert value(engine, "llm_request_duration_seconds_count") == 0
 
 

@@ -16,7 +16,6 @@ LOW_KV = EngineMetrics(0.05, 4, 0)
 
 
 def run(current, steps, state=State(), start=1000.0, config=CONFIG):
-    """Feed one sample per second and return the replica count after each."""
     counts = []
     for offset, samples in enumerate(steps):
         current, state = decide(config, state, current, samples, start + offset)

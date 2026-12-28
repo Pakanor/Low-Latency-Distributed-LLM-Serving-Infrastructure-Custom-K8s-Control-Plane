@@ -50,7 +50,7 @@ async def run(args: argparse.Namespace) -> bool:
                 if first == first:
                     first_tokens.append(first)
                 if result != "ok":
-                    await asyncio.sleep(0.5)  # Do not hammer a server that is down.
+                    await asyncio.sleep(0.5)
 
         await asyncio.gather(*(user(number) for number in range(args.clients)))
 

@@ -34,7 +34,6 @@ class PrefixCache:
         return len(self._blocks)
 
     def match(self, digests: Iterable[bytes]) -> List[int]:
-        """Blocks of the longest cached prefix."""
         blocks = []
         for digest in digests:
             block = self._blocks.get(digest)
@@ -63,7 +62,6 @@ class PrefixCache:
         )
 
     def evict(self, count: int) -> int:
-        """Free up to ``count`` unused blocks and return how many were freed."""
         victims = []
         for digest, block in self._blocks.items():
             if len(victims) == count:

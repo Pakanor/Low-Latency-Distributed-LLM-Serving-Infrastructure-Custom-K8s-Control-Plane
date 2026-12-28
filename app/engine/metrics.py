@@ -20,7 +20,6 @@ class EngineMetrics:
     """Times are taken in the engine: network and slow clients are not included."""
 
     def __init__(self) -> None:
-        # One registry per engine, so that several can live in one process.
         self.registry = CollectorRegistry()
         self.queue_time = Histogram(
             "llm_queue_seconds", "Time from arrival to the first scheduled step.",

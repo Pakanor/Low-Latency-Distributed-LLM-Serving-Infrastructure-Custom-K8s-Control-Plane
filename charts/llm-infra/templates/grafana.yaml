@@ -40,7 +40,6 @@ spec:
       labels:
         app: llm-grafana
       annotations:
-        # Restart when the dashboard or the data source changes.
         checksum/config: {{ printf "%s %s" (.Files.Get "dashboards/llm-serving.json") .Values.monitoring.scrapeInterval | sha256sum }}
     spec:
       automountServiceAccountToken: false

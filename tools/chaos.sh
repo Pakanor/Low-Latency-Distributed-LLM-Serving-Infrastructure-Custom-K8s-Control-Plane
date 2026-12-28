@@ -22,11 +22,9 @@ case "$action" in
     k delete "$pod" --grace-period=0 --force
     ;;
   slow-engine)
-    # Four busy loops share the pod's CPU limit with the engine for a minute.
     k exec "$pod" -- sh -c 'for _ in 1 2 3 4; do timeout 60 python -c "while True: pass" & done; wait' || true
     ;;
   out-of-memory)
-    # Grow until the pod's memory limit is hit and the kernel kills the container.
     k exec "$pod" -- python -c '
 hog = []
 while True:

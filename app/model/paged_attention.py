@@ -77,7 +77,6 @@ class PagedStepContext:
 
     @property
     def last_token_indices(self) -> torch.Tensor:
-        """Flat index of the last new token of every sequence."""
         return self.cu_seqlens[1:] - 1
 
     @cached_property
