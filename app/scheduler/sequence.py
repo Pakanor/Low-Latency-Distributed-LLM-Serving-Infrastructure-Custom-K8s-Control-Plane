@@ -1,7 +1,7 @@
 import math
 import time
 from enum import Enum
-from typing import List, Optional
+from typing import Collection, List, Optional, Union
 import llm_allocator_cpp
 import torch
 
@@ -19,7 +19,7 @@ class Sequence:
         prompt: str = "",
         prompt_token_ids: Optional[List[int]] = None,
         max_tokens: int = 128,
-        eos_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, Collection[int]]] = None,
         deadline: Optional[float] = None,
         temperature: float = 0.0,
         top_p: float = 1.0,
@@ -38,9 +38,27 @@ class Sequence:
         self.output_token_ids: List[int] = []
         self.status = SequenceStatus.WAITING
         self.created_time = time.time()
+        # time.monotonic() values for the latency metrics.
+        self.created_at = time.monotonic()
+        self.scheduled_at: Optional[float] = None
+        self.last_token_at: Optional[float] = None
         self.max_tokens = max_tokens
         self.eos_token_id = eos_token_id
+        if eos_token_id is None:
+            eos_token_id = ()
+        elif isinstance(eos_token_id, int):
+            eos_token_id = (eos_token_id,)
+        self._eos_token_ids = frozenset(eos_token_id)
         self.block_table: Optional[llm_allocator_cpp.SequenceBlockTable] = None
+        # Tokens whose KV is in the blocks once the current step has run, and
+        # how many of them that step computes.
+        self.num_computed = 0
+        self.num_scheduled = 0
+        self.block_digests: List[bytes] = []
+        self.num_cached_blocks = 0
+        self.arrival = 0
+        self.times_bypassed = 0
+        self.allocation_failures = 0
         # Compare only with time.monotonic(): this is not a wall-clock time.
         self.deadline = deadline
         self.temperature = temperature
@@ -65,7 +83,7 @@ class Sequence:
 
     def append_token(self, token_id: int) -> None:
         self.output_token_ids.append(token_id)
-        if token_id == self.eos_token_id:
+        if token_id in self._eos_token_ids:
             self.finish("stop")
         elif len(self.output_token_ids) >= self.max_tokens:
             self.finish("length")

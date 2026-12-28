@@ -1,0 +1,117 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-engine-primary
+  labels:
+    app: llm-engine
+spec:
+  {{- if not .Values.autoscaler.enabled }}
+  replicas: {{ .Values.engine.replicas }}
+  {{- end }}
+  # With the autoscaler there is no replicas field: an upgrade must not reset its number.
+  selector:
+    matchLabels:
+      app: llm-engine
+  template:
+    metadata:
+      labels:
+        app: llm-engine
+      annotations:
+        prometheus.io/scrape: "true"
+    spec:
+      # preStop + LLM_SHUTDOWN_TIMEOUT must fit in here.
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+      containers:
+      - name: engine
+        image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+        imagePullPolicy: IfNotPresent
+        ports:
+        - name: http
+          containerPort: 8000
+        env:
+        - name: MODEL_NAME
+          value: {{ .Values.engine.model | quote }}
+        - name: LLM_DEVICE
+          value: "cpu"
+        - name: LLM_DTYPE
+          value: "fp32"
+        - name: LLM_KV_BUDGET_MIB
+          value: {{ .Values.engine.kvBudgetMib | quote }}
+        - name: LLM_MAX_MODEL_LEN
+          value: {{ .Values.engine.maxModelLen | quote }}
+        - name: LLM_NUM_THREADS
+          value: {{ .Values.engine.threads | quote }}
+        - name: LLM_SHUTDOWN_TIMEOUT
+          value: "22"
+        - name: REQUEST_TIMEOUT_SECONDS
+          value: {{ .Values.engine.requestTimeoutSeconds | quote }}
+        securityContext:
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop: ["ALL"]
+        lifecycle:
+          preStop:
+            # Keep serving until the Service has stopped sending requests here.
+            sleep:
+              seconds: 3
+        resources:
+          {{- toYaml .Values.engine.resources | nindent 10 }}
+        volumeMounts:
+        - name: hf-cache-storage
+          mountPath: /hf-cache
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 5
+          failureThreshold: 60
+        readinessProbe:
+          httpGet:
+            path: /ready
+            port: 8000
+          periodSeconds: 5
+          timeoutSeconds: 5
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 20
+          timeoutSeconds: 5
+          failureThreshold: 3
+      volumes:
+      - name: hf-cache-storage
+        persistentVolumeClaim:
+          claimName: hf-model-cache-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-engine-service
+  labels:
+    app: llm-engine
+spec:
+  selector:
+    app: llm-engine
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hf-model-cache-pvc
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.engine.modelCacheSize }}

@@ -1,0 +1,162 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>llm-infra chat</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d5d9de, #3a4048); --soft: light-dark(#f1f3f5, #23272d);
+          --muted: light-dark(#5c6570, #a0a8b2); --accent: light-dark(#0b6b5d, #4fc3ae); --bad: light-dark(#b3261e, #ff8a80); }
+  * { box-sizing: border-box; }
+  body { margin: 0; height: 100dvh; display: flex; flex-direction: column; font: 16px/1.5 system-ui, sans-serif;
+         background: light-dark(#fff, #181b1f); color: light-dark(#1b1f24, #e8eaed); }
+  header, main, form { width: 100%; max-width: 46rem; margin: 0 auto; padding: .75rem 1rem; }
+  header { display: flex; justify-content: space-between; gap: 1rem; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 1rem; margin: 0; }
+  #replicas, .stats { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+  main { flex: 1; overflow-y: auto; }
+  .message { margin: 0 0 1rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .user { background: var(--soft); border-radius: .5rem; padding: .5rem .75rem; margin-left: 15%; }
+  .error { color: var(--bad); }
+  .stats { margin: -.75rem 0 1.25rem; }
+  form { display: flex; gap: .5rem; border-top: 1px solid var(--line); }
+  textarea { flex: 1; min-width: 0; resize: none; font: inherit; color: inherit; background: var(--soft);
+             border: 1px solid var(--line); border-radius: .5rem; padding: .5rem .75rem; }
+  button { font: inherit; padding: 0 1rem; border: 1px solid var(--accent); border-radius: .5rem;
+           background: none; color: var(--accent); cursor: pointer; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+</style>
+</head>
+<body>
+<header><h1>SmolLM-135M chat</h1><span id="replicas"></span></header>
+<main id="log" aria-live="polite">
+  <p class="message">This is a very small model: it shows how the system works, not good answers.</p>
+</main>
+<form id="form">
+  <textarea id="input" rows="2" maxlength="2000" aria-label="Message" placeholder="Write a message" required autofocus></textarea>
+  <button id="send">Send</button>
+</form>
+<script>
+const MAX_TOKENS = 200;
+const HISTORY = 5;  // Messages sent along, odd so that the first is the user's. The context is 2048 tokens.
+const log = document.getElementById("log");
+const input = document.getElementById("input");
+const button = document.getElementById("send");
+const messages = [];
+let running = null;
+
+function add(className, text = "") {
+  const element = document.createElement("p");
+  element.className = className;
+  element.textContent = text;
+  log.append(element);
+  log.scrollTop = log.scrollHeight;
+  return element;
+}
+
+// Typed control tokens would end the message early.
+const clean = (text) => text.replaceAll(/<\|im_(start|end)\|>/g, "");
+
+function chatPrompt() {
+  const turns = messages.slice(-HISTORY).map(({ role, text }) => `<|im_start|>${role}\n${clean(text)}<|im_end|>\n`);
+  return turns.join("") + "<|im_start|>assistant\n";
+}
+
+async function* events(response) {
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += value;
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      if (line.startsWith("data: ")) yield JSON.parse(line.slice(6));
+    }
+  }
+}
+
+async function errorText(response) {
+  const body = await response.json().catch(() => ({}));
+  return typeof body.detail === "string" ? body.detail : `The server answered ${response.status}`;
+}
+
+async function ask(text) {
+  messages.push({ role: "user", text });
+  add("message user", text);
+  const reply = add("message", "…");
+  const started = performance.now();
+  let answer = "", tokens = 0, first = 0, last = 0, ended = false;
+  running = new AbortController();
+  button.textContent = "Stop";
+  try {
+    const response = await fetch("v1/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ prompt: chatPrompt(), max_tokens: MAX_TOKENS, temperature: 0.7, top_p: 0.9 }),
+      signal: running.signal,
+    });
+    if (!response.ok) throw new Error(await errorText(response));
+    for await (const event of events(response)) {
+      if (event.error) throw new Error(`Generation ended early: ${event.error}`);
+      if (event.token_id !== undefined) {
+        last = performance.now();
+        first ||= last;
+        tokens += 1;
+      }
+      ended = event.finished;
+      answer += event.text ?? "";
+      reply.textContent = answer || "…";
+      log.scrollTop = log.scrollHeight;
+    }
+    if (!ended) throw new Error("The connection was cut before the answer was complete.");
+  } catch (error) {
+    if (error.name !== "AbortError") add("message error", error.message);
+  } finally {
+    running = null;
+    button.textContent = "Send";
+  }
+  if (!answer) {
+    messages.pop();
+    reply.remove();
+    return;
+  }
+  messages.push({ role: "assistant", text: answer });
+  const rate = tokens > 1 ? `, ${((tokens - 1) * 1000 / (last - first)).toFixed(1)} tokens/s` : "";
+  add("stats", `first token after ${((first - started) / 1000).toFixed(2)} s, ${tokens} tokens${rate}`);
+}
+
+document.getElementById("form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (running) return running.abort();
+  const text = input.value.trim();
+  if (!text) return;
+  input.value = "";
+  ask(text);
+});
+
+button.addEventListener("click", (event) => {
+  if (running) { event.preventDefault(); running.abort(); }
+});
+
+input.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  if (!running) event.target.form.requestSubmit();
+});
+
+async function showReplicas() {
+  const target = document.getElementById("replicas");
+  try {
+    const { ready_replicas: count } = await (await fetch("health")).json();
+    target.textContent = `${count} engine ${count === 1 ? "replica" : "replicas"} ready`;
+  } catch {
+    target.textContent = "router unreachable";
+  }
+}
+showReplicas();
+setInterval(showReplicas, 3000);
+</script>
+</body>
+</html>

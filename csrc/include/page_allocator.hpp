@@ -97,6 +97,24 @@ public:
         blocks_[block_id].ref_count++;
     }
 
+    // share_block plus the block's generation, under one lock.
+    uint64_t share_block_with_generation(int block_id) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate_block_id(block_id);
+        if (blocks_[block_id].ref_count <= 0) {
+            throw std::runtime_error("Cannot share unallocated block " + std::to_string(block_id));
+        }
+        blocks_[block_id].ref_count++;
+        return blocks_[block_id].generation;
+    }
+
+    // 0 for a free block.
+    int get_ref_count(int block_id) const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        validate_block_id(block_id);
+        return blocks_[block_id].ref_count;
+    }
+
     // Drops one reference.
     void free_block(int block_id) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -239,6 +257,18 @@ public:
         uint64_t generation = allocator_->get_block_generation(block_id);
         reserve_one();
         push_block(block_id, generation);
+    }
+
+    // Adds a block already full of tokens, sharing it with its current owners.
+    // Tokens after it go to a new block, so a shared block is never written.
+    void append_shared_block(int block_id) {
+        check_not_moved();
+        if (tokens_count_ != physical_blocks_.size() * block_size_) {
+            throw std::logic_error("A shared block must follow full blocks only");
+        }
+        reserve_one();
+        push_block(block_id, allocator_->share_block_with_generation(block_id));
+        tokens_count_ += block_size_;
     }
 
     void replace_block(int old_block_id, int new_block_id) {

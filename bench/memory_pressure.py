@@ -32,9 +32,15 @@ VARIANTS = ("paged", "contiguous-reserved", "naive")
 MIB = 1024 * 1024
 
 
-def scaled_rows(rows: list[dict[str, Any]], scale: int, rate: float) -> list[dict[str, Any]]:
-    """Shorten requests by `scale`; rate 0 means that all arrive at once."""
+def scaled_rows(
+    rows: list[dict[str, Any]], scale: int, rate: float, shared_prefix: int = 0
+) -> list[dict[str, Any]]:
+    """Shorten requests by `scale`; rate 0 means that all arrive at once.
+
+    shared_prefix adds that many identical tokens in front of every prompt, like a system prompt.
+    """
     out, now = [], 0.0
+    prefix = [100 + i for i in range(shared_prefix)]
     for row in rows:
         now += row["arrival_gap"] / rate if rate > 0 else 0.0
         prompt_len = math.ceil(row["prompt_len"] / scale)
@@ -42,7 +48,7 @@ def scaled_rows(rows: list[dict[str, Any]], scale: int, rate: float) -> list[dic
         total_len = math.ceil((row["prompt_len"] + row["output_len"]) / scale)
         out.append({
             "id": row["id"],
-            "prompt": row["prompt_token_ids"][:prompt_len],
+            "prompt": prefix + row["prompt_token_ids"][:prompt_len],
             "output_len": max(1, total_len - prompt_len),
             "arrival": now,
         })
@@ -64,7 +70,7 @@ class PoolProbe:
             outputs = schedule()
             # A prefill of a sequence that already produced tokens is a restart.
             self.recomputed_tokens += sum(
-                s.total_len for s in outputs.scheduled_prefills if s.output_token_ids
+                s.num_scheduled for s in outputs.scheduled_prefills if s.output_token_ids
             )
             # Taken here because step() frees finished sequences before it returns.
             self.last = self._measure()
@@ -175,7 +181,9 @@ def worker(job: dict[str, Any]) -> dict[str, Any]:
     model, _ = load_model_and_tokenizer(job["model"], torch.float32, torch.device("cpu"))
     bytes_per_token = kv_bytes_per_token(model)
     rss = RssSampler()
-    engine = make_engine(job["variant"], model, job["max_model_len"], job["budget_mib"], block_size=job["block_size"])
+    engine = make_engine(job["variant"], model, job["max_model_len"], job["budget_mib"],
+                         block_size=job["block_size"], prefill_chunk_size=job["prefill_chunk"],
+                         enable_prefix_cache=job["prefix_cache"])
 
     # Warm up on the same engine, then forget the warm-up request.
     engine.add_request([1] * 8, 3)
@@ -204,6 +212,7 @@ def worker(job: dict[str, Any]) -> dict[str, Any]:
         preemptions=probe.scheduler.preemption_count if probe else 0,
         recomputed_tokens=probe.recomputed_tokens if probe else 0,
         over_budget_steps=0 if probe else engine.over_budget_steps,
+        prefix_hit_tokens=engine.kv_cache_manager.prefix_hit_tokens if probe else 0,
         rss_peak_mib=rss.peak_bytes / MIB,
         rss_growth_mib=(rss.peak_bytes - rss.start_bytes) / MIB,
     )
@@ -252,6 +261,9 @@ def main() -> None:
     ap.add_argument("--max-model-len", type=int, default=512)
     ap.add_argument("--block-size", type=int, default=16)
     ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--prefill-chunk", type=int, help="paged only: prompt tokens per step while decoding")
+    ap.add_argument("--prefix-cache", action="store_true", help="paged only: reuse KV of equal prefixes")
+    ap.add_argument("--shared-prefix", type=int, default=0, help="identical tokens in front of every prompt")
     ap.add_argument("--repeats", type=int, default=5)
     ap.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
     ap.add_argument("--model", default="HuggingFaceTB/SmolLM-135M-Instruct")
@@ -267,7 +279,7 @@ def main() -> None:
 
     from bench.env_info import collect
 
-    rows = scaled_rows(load_jsonl(Path(args.trace))[: args.requests], args.scale, args.rate)
+    rows = scaled_rows(load_jsonl(Path(args.trace))[: args.requests], args.scale, args.rate, args.shared_prefix)
     runs: list[dict[str, Any]] = []
     for repeat in range(args.repeats):
         # Rotate the order so that slow drift does not always hit the same variant.

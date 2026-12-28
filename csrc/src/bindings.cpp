@@ -15,6 +15,7 @@ PYBIND11_MODULE(llm_allocator_cpp, m) {
         .def("allocate_block", &llm_infra::PageAllocator::allocate_block, py::call_guard<py::gil_scoped_release>())
         .def("allocate_blocks", &llm_infra::PageAllocator::allocate_blocks, py::arg("count"), py::call_guard<py::gil_scoped_release>())
         .def("share_block", &llm_infra::PageAllocator::share_block, py::arg("block_id"), py::call_guard<py::gil_scoped_release>())
+        .def("get_ref_count", &llm_infra::PageAllocator::get_ref_count, py::arg("block_id"))
         .def("free_block", &llm_infra::PageAllocator::free_block, py::arg("block_id"), py::call_guard<py::gil_scoped_release>())
         .def("get_block_size", &llm_infra::PageAllocator::get_block_size)
         .def("get_bytes_per_token", &llm_infra::PageAllocator::get_bytes_per_token)
@@ -29,6 +30,7 @@ PYBIND11_MODULE(llm_allocator_cpp, m) {
         .def(py::init<llm_infra::PageAllocator&>(), py::arg("allocator"), py::keep_alive<1, 2>())
         .def("append_token", &llm_infra::SequenceBlockTable::append_token)
         .def("append_block", &llm_infra::SequenceBlockTable::append_block, py::arg("block_id"))
+        .def("append_shared_block", &llm_infra::SequenceBlockTable::append_shared_block, py::arg("block_id"))
         .def("release", &llm_infra::SequenceBlockTable::release)
         .def("replace_block", &llm_infra::SequenceBlockTable::replace_block,
              py::arg("old_block_id"), py::arg("new_block_id"))

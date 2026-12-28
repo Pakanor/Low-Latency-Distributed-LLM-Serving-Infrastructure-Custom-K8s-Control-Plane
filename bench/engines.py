@@ -295,6 +295,8 @@ class PagedEngine(_SchedulerEngineBase):
         block_size: int = 16,
         max_batch_size: int = 64,
         max_num_batched_tokens: Optional[int] = None,
+        prefill_chunk_size: Optional[int] = None,
+        enable_prefix_cache: bool = False,
     ):
         super().__init__()
         if max_num_batched_tokens is None:
@@ -314,6 +316,7 @@ class PagedEngine(_SchedulerEngineBase):
             block_size=block_size,
             dtype=next(model.parameters()).dtype,
             device=next(model.parameters()).device,
+            enable_prefix_cache=enable_prefix_cache,
         )
         self.scheduler = Scheduler(
             kv_cache_manager=self.kv_cache_manager,
@@ -322,6 +325,7 @@ class PagedEngine(_SchedulerEngineBase):
             block_size=block_size,
             allocator=self.kv_cache_manager.get_allocator(),
             max_model_len=max_model_len,
+            prefill_chunk_size=prefill_chunk_size,
         )
         self.engine = LLMEngine(
             kv_cache_manager=self.kv_cache_manager,
@@ -384,8 +388,9 @@ def make_engine(
     block_size: int = 16,
     max_batch_size: int = 64,
     max_num_batched_tokens: Optional[int] = None,
+    **paged_options,
 ) -> EngineProtocol:
-    """Factory function to create engine variant."""
+    """Factory function to create engine variant; paged_options go to the paged one only."""
     budget_bytes = budget_mib * 1024 * 1024
 
     if variant == "paged":
@@ -396,6 +401,7 @@ def make_engine(
             block_size=block_size,
             max_batch_size=max_batch_size,
             max_num_batched_tokens=max_num_batched_tokens,
+            **paged_options,
         )
     elif variant == "contiguous-reserved":
         return ContiguousReservedEngine(

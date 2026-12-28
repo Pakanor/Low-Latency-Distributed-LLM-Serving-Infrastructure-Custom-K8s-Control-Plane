@@ -2,7 +2,7 @@
 
 A small LLM inference engine built around a paged KV-cache allocator written in C++. It runs on a CPU, serves requests over HTTP, and comes with benchmarks that show when paging helps and when it does not.
 
-**The short answer:** paging helps once KV memory is the bottleneck. With 24 requests arriving at once and 128 MiB of KV memory, the engine produced 19% more tokens per second than with worst-case reservation. When memory was plentiful, throughput was the same.
+**The short answer:** paging helps once KV memory is the bottleneck. With 24 requests arriving at once and 128 MiB of KV memory, the engine produced 36% more tokens per second than with worst-case reservation. When memory was plentiful, throughput was the same.
 
 ## What it does
 
@@ -19,8 +19,11 @@ HTTP + SSE (FastAPI)          app/api
 
 - **Allocator.** A thread-safe pool of block ids with a FIFO free list, reference counts and generation numbers. A stale block table cannot free a block that has since been given to someone else.
 - **Batching.** Sequences of different lengths are joined into one flat batch, with no padding.
-- **Preemption.** When blocks run out, the scheduler evicts a running sequence and later recomputes it. Its output does not change.
-- **API.** `/v1/completions` (always streams), `/generate` (one JSON reply), `/health` and `/metrics`. Temperature, top-p, seed, stop on EOS and request timeouts are supported.
+- **Preemption.** When blocks run out, the scheduler evicts the newest running sequence and later recomputes it. Its output does not change.
+- **Prefix sharing.** Requests that start with the same tokens share the blocks that hold them. Finished blocks stay cached until the memory is needed.
+- **Chunked prefill.** While others are generating, a long prompt is read 64 tokens per step, so it does not stall them.
+- **Control plane.** A router and an autoscaler for Kubernetes, see below.
+- **API.** `/v1/completions` (always streams), `/generate` (one JSON reply), `/health`, `/ready` and `/metrics`. Temperature, top-p, seed, stop on EOS and request timeouts are supported.
 
 ## Results
 
@@ -28,27 +31,34 @@ Laptop with an AMD Ryzen 3 3250U (2 cores, 4 threads, 6 GB RAM), CPU only, SmolL
 
 ### The whole engine under load
 
-The same 24 requests, 128 MiB for the KV cache, up to 512 tokens per request. Tokens per second:
-
-| Arrival rate | Paged | Reserved up front | One at a time, unmanaged |
-|---|---|---|---|
-| 0.1 requests/s | 8.9 | 8.9 | 8.9 |
-| 0.2 requests/s | 16.0 | 16.0 | 12.0 (2 rejected) |
-| 0.4 requests/s | **21.1** | 18.9 | 12.5 (3–4 rejected) |
-| All at once | **22.3** | 18.7 | 12.7 (3 rejected) |
-
-*Reserved up front* uses the same engine but gives every request its maximum length. *One at a time* runs a separate Hugging Face cache for each request without batching, so most of its gap comes from batching, not from paging. Medians of 3 runs, or 5 for "all at once". Finished requests got identical tokens from all three.
-
-Paging is not better at everything:
+The same 24 requests, 128 MiB for the KV cache, up to 512 tokens per request. *Reserved up front* is the same engine, but every request gets its maximum length. Medians of 3 runs; all requests got identical tokens from both.
 
 | | Paged | Reserved up front |
 |---|---|---|
-| Median time to first token, 0.4 requests/s | **1.5 s** | 23.1 s |
-| p95 request latency, 0.4 requests/s | 92.1 s | **75.6 s** |
-| p99 gap between tokens, all at once | 3.6 s | **1.6 s** |
-| Tokens computed twice after preemption, all at once | 1690 | **0** |
+| **All at once:** tokens per second | **30.8** | 22.7 |
+| Median time to first token | **12.3 s** | 48.1 s |
+| p95 request latency | **86.0 s** | 114.1 s |
+| p99 gap between tokens | **0.65 s** | 1.12 s |
+| Most sequences at once | **19** | 5 |
+| **0.4 requests/s:** tokens per second | **24.4** | 21.6 |
+| Median time to first token | **1.6 s** | 13.5 s |
+| p95 request latency | 71.8 s | **62.3 s** |
+| p99 gap between tokens | **0.61 s** | 1.11 s |
 
-Paging admits 2.6 times more sequences at once, but they share the same two cores. Each one then runs less evenly.
+Paging is not better at everything. It admits more sequences, but they share the same two cores, so under a steady load the slowest requests take longer. In an earlier version, at 0.1 and 0.2 requests/s, throughput was the same.
+
+Splitting prompts has a price too. Compared with the version before it, the p99 gap between tokens fell from 2.9 s to 0.65 s with all requests at once, but the median time to first token rose from 8.9 s to 12.3 s.
+
+### Shared prefixes
+
+16 requests at once that start with the same 128 tokens, like a system prompt:
+
+| | Without sharing | With sharing |
+|---|---|---|
+| Tokens per second | 20.5 | **25.9** |
+| Median time to first token | 14.7 s | **9.7 s** |
+| p95 time to first token | 44.4 s | **19.0 s** |
+| Preemptions | 7 | **1** |
 
 ### One long sequence
 
@@ -62,7 +72,7 @@ Time per generated token with about 2000 tokens of context:
 
 At 128 and 512 tokens the differences are within run-to-run noise.
 
-Reading a 2000-token prompt is slower than in Hugging Face, 16.3 s against 13.7 s. The engine passes a full attention mask, which stops PyTorch from skipping the upper half of the matrix. In an experiment, using the causal flag instead brought it down to 13.9 s with identical logits. The engine does not do this yet.
+Reading a 2000-token prompt takes 11.0 s, the same as in Hugging Face (11.1 s, both computing logits for the last token only).
 
 ### Fragmentation simulation
 
@@ -99,6 +109,37 @@ curl -s localhost:8000/generate -H 'Content-Type: application/json' \
 
 Send the same body to `/v1/completions` to receive tokens as they are generated.
 
+## Kubernetes
+
+```
+client ─ llm-router ─┬─ llm-engine pod      router: free KV, load and shared prefix decide
+                     └─ llm-engine pod
+         llm-autoscaler ─ reads /metrics, sets the number of engine pods (1 to 2)
+```
+
+The router (`controlplane/router.py`) sends a request to the replica with free KV memory and little load, and prefers one that has already seen the start of the prompt. The autoscaler adds a replica when requests wait or KV memory runs low for 15 s, and removes it after 5 minutes without any work. Both talk to the Kubernetes API directly, with only the permissions they need.
+
+```bash
+docker build -t llm-engine:dev . && docker build -t llm-controlplane:dev controlplane
+k3d cluster create llm-infra
+bash tools/k3d_import.sh llm-infra
+helm install llm-infra charts/llm-infra --wait --timeout 10m
+kubectl port-forward svc/llm-router 8080      # chat page and API on http://localhost:8080
+kubectl port-forward svc/llm-grafana 3000     # dashboard on http://localhost:3000
+```
+
+The chart also installs Prometheus and Grafana (`--set monitoring.enabled=false` leaves them out). The dashboard shows time to first token, gaps between tokens, queue time, KV memory per replica and failures. The histograms behind it are measured in the engine, from the arrival of a request, so network time is not included.
+
+```bash
+bash tools/smoke_k8s.sh                                      # check an installation
+python tools/load.py http://localhost:8080 --clients 14      # load, reports failed streams
+bash tools/chaos.sh kill-pod                                 # or: slow-engine, out-of-memory
+```
+
+`.github/workflows/deploy.yml` builds both images, scans them, installs the chart on k3d and runs the smoke test with the real model. On `main` it then publishes the images to GHCR and commits their tag to `charts/llm-infra/values-ghcr.yaml`. Argo CD follows that file once `deploy/argocd/application.yaml` is applied.
+
+The router and autoscaler were checked on a single-node k3d cluster: under 14 parallel clients the second replica was ready after 38 s, and all 104 streams finished although one engine pod was deleted while they ran.
+
 ## Tests
 
 ```bash
@@ -118,7 +159,8 @@ Run them one at a time on an idle machine. The load test takes about 40 minutes.
 
 ```bash
 python bench/make_trace.py                                        # request lengths
-python bench/memory_pressure.py --output pressure.json            # add --rate 0.4 for arrivals over time
+python bench/memory_pressure.py --prefill-chunk 64 --prefix-cache --output pressure.json
+                                                                  # add --rate 0.4 for arrivals over time
 python bench/gather_cost.py --block-sizes 16                      # time per token, one sequence
 bash csrc/build_tests.sh --build-type Release
 ./csrc/fragmentation_bench                                        # simulation
@@ -129,6 +171,7 @@ bash csrc/build_tests.sh --build-type Release
 
 - CPU only. The GPU was not used and nothing here predicts GPU performance.
 - One model, one length distribution and one memory budget were tested under load. The point where paging starts to win will move with all three.
-- `share_block` exists in the allocator, but the engine does not share prefixes between requests yet.
-- Under constant load, small requests can overtake a large waiting one for a long time.
-- There is no control plane. `k8s/` holds basic manifests for a single server.
+- There is no login and no per-user limit, and Grafana is open to everyone who can reach it. Do not expose this to the internet.
+- The router is a single replica and keeps its state in memory.
+- Kubernetes chooses which pod to remove when scaling down. A request that arrives at that moment has about 25 s to finish.
+- The autoscaler was tested with two replicas on one laptop. They share its two cores, so this shows that scaling works, not that it is faster.

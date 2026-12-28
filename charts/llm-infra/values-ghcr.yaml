@@ -1,0 +1,10 @@
+# Images published by .github/workflows/deploy.yml, which also updates both tags.
+engine:
+  image:
+    repository: ghcr.io/pakanor/llm-engine
+    tag: main
+
+controlplane:
+  image:
+    repository: ghcr.io/pakanor/llm-controlplane
+    tag: main

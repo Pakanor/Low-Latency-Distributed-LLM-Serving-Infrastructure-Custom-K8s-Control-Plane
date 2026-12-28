@@ -1,0 +1,57 @@
+{{- if .Values.autoscaler.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-autoscaler
+  labels:
+    app: llm-autoscaler
+spec:
+  # Never two at once: each would act on its own samples and cooldowns.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-autoscaler
+  template:
+    metadata:
+      labels:
+        app: llm-autoscaler
+    spec:
+      serviceAccountName: llm-autoscaler
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: autoscaler
+        image: "{{ .Values.controlplane.image.repository }}:{{ .Values.controlplane.image.tag }}"
+        imagePullPolicy: IfNotPresent
+        command: ["python", "-m", "controlplane.autoscaler"]
+        env:
+        - name: ENGINE_SERVICE
+          value: "llm-engine-service"
+        - name: ENGINE_DEPLOYMENT
+          value: "llm-engine-primary"
+        - name: MIN_REPLICAS
+          value: {{ .Values.autoscaler.minReplicas | quote }}
+        - name: MAX_REPLICAS
+          value: {{ .Values.autoscaler.maxReplicas | quote }}
+        {{- range $name, $value := .Values.autoscaler.env }}
+        - name: {{ $name }}
+          value: {{ $value | quote }}
+        {{- end }}
+        resources:
+          requests:
+            cpu: "20m"
+            memory: "48Mi"
+          limits:
+            cpu: "200m"
+            memory: "128Mi"
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+{{- end }}

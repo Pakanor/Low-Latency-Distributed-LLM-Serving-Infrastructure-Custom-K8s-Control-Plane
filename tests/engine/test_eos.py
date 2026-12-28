@@ -1,4 +1,5 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -149,3 +150,30 @@ def test_generate_without_eos_runs_to_max_tokens(serve, tokenizer):
     assert response.status_code == 200
     assert response.json()["tokens_generated"] == 6
     assert admitted[0].finish_reason == "length"
+
+
+@pytest.mark.parametrize("ids", [[250, "eos"], ("eos",), {"eos", 251}])
+def test_engine_stops_on_any_listed_eos(ids):
+    tokens = _forced_tokens(3)
+    engine = _make_engine()
+    eos = [tokens[1] if i == "eos" else i for i in ids]
+    seq = engine.add_request([1, 2, 3], max_tokens=6, eos_token_id=eos)
+    _run(engine, seq)
+    assert seq.output_token_ids == tokens[:2]
+    assert seq.finish_reason == "stop"
+
+
+@pytest.mark.parametrize("from_model", [lambda eos: eos, lambda eos: [250, eos]])
+def test_api_uses_the_generation_config_eos_too(serve, monkeypatch, from_model):
+    """Chat models end a turn with an id the tokenizer does not call EOS."""
+    tokens = _forced_tokens(len(PROMPT))
+    _, admitted = serve(_Tokenizer(251))
+    config = SimpleNamespace(eos_token_id=from_model(tokens[1]))
+    monkeypatch.setattr(server_module, "model", SimpleNamespace(generation_config=config))
+
+    with TestClient(app) as client:
+        response = client.post("/generate", json={"prompt": PROMPT, "max_tokens": 6})
+
+    assert response.json()["tokens_generated"] == 2
+    assert admitted[0].finish_reason == "stop"
+    assert 251 in admitted[0].eos_token_id

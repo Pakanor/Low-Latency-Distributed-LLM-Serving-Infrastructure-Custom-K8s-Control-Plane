@@ -3,11 +3,12 @@ import asyncio
 import threading
 import time
 import torch
-from typing import List, Dict, Optional, Tuple
+from typing import Collection, Dict, List, Optional, Tuple, Union
 from app.scheduler.sequence import Sequence, SequenceStatus
 from app.scheduler.scheduler import Scheduler
 from app.memory.manager import PagedKVCacheManager
 from app.model.client import K8sModelClient
+from app.engine.metrics import EngineMetrics
 from app.engine.sampling import sample_token
 from app.model.paged_attention import (
     PagedStepContext,
@@ -26,10 +27,15 @@ class LLMEngine:
         model_client: Optional[K8sModelClient] = None,
         model=None,
     ) -> None:
+        if model is None and model_client is not None and (
+            kv_cache_manager.prefix_cache is not None or scheduler.prefill_chunk_size is not None
+        ):
+            raise ValueError("The remote model client needs whole prompts: no prefix cache, no prefill chunks")
         self.kv_cache_manager = kv_cache_manager
         self.scheduler = scheduler
         self.model_client = model_client
         self.model = model
+        self.metrics = EngineMetrics()
         self.seq_counter = 0
         self._seq_counter_lock = threading.Lock()
         self._scheduler_lock = threading.Lock()
@@ -50,7 +56,7 @@ class LLMEngine:
         prompt_token_ids: List[int],
         max_tokens: int = 128,
         deadline: Optional[float] = None,
-        eos_token_id: Optional[int] = None,
+        eos_token_id: Optional[Union[int, Collection[int]]] = None,
         temperature: float = 0.0,
         top_p: float = 1.0,
         seed: Optional[int] = None,
@@ -85,10 +91,10 @@ class LLMEngine:
             for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
                 # Deadline first: a handler that times out also sets abandon_requested.
                 if seq.deadline is not None and now >= seq.deadline:
-                    self.scheduler.free_sequence(seq, reason="timeout")
+                    self._free(seq, "timeout")
                     freed.append(seq)
                 elif seq.abandon_requested:
-                    self.scheduler.free_sequence(seq)
+                    self._free(seq)
                     freed.append(seq)
             return freed
 
@@ -165,29 +171,15 @@ class LLMEngine:
             last_values = values[:, -1]
             self.kv_cache_manager.write_single_token_kv(seq, last_keys, last_values)
 
-    def _group_inputs(
-        self,
-        sequences: List[Sequence],
-        is_prefill: bool,
-    ) -> Tuple[List[List[int]], List[int]]:
+    @staticmethod
+    def _group_inputs(sequences: List[Sequence]) -> Tuple[List[List[int]], List[int]]:
         """Tokens each sequence contributes to this step, and where they land."""
-        if is_prefill:
-            token_lists = [seq.get_token_ids() for seq in sequences]
-            start_positions = [0] * len(sequences)
-        else:
-            token_lists = [self._last_decode_token(seq) for seq in sequences]
-            start_positions = []
-            for seq in sequences:
-                if seq.block_table is not None:
-                    start_positions.append(seq.block_table.get_tokens_count() - 1)
-                else:
-                    start_positions.append(max(0, len(seq.prompt_token_ids) + len(seq.output_token_ids) - 1))
+        start_positions = [seq.num_computed - seq.num_scheduled for seq in sequences]
+        token_lists = [
+            seq.get_token_ids()[start:seq.num_computed]
+            for seq, start in zip(sequences, start_positions)
+        ]
         return token_lists, start_positions
-
-    def _last_decode_token(self, seq: Sequence) -> List[int]:
-        if seq.output_token_ids:
-            return [seq.output_token_ids[-1]]
-        return [seq.prompt_token_ids[-1]]
 
     def _ensure_paged_attention(self) -> None:
         if self._paged_attention_registered:
@@ -195,16 +187,11 @@ class LLMEngine:
         register_paged_attention(self.model)
         self._paged_attention_registered = True
 
-    def _paged_forward_group(
-        self,
-        sequences: List[Sequence],
-        is_prefill: bool,
-    ) -> List[int]:
+    def _paged_forward(self, sequences: List[Sequence]) -> torch.Tensor:
+        """Logits after the last scheduled token of every sequence, one row each."""
         self._ensure_paged_attention()
 
-        token_lists, start_positions = self._group_inputs(sequences, is_prefill)
-        new_token_counts = [len(tokens) for tokens in token_lists]
-
+        token_lists, start_positions = self._group_inputs(sequences)
         flat_input = torch.tensor(
             [token for tokens in token_lists for token in tokens],
             dtype=torch.long,
@@ -215,31 +202,56 @@ class LLMEngine:
             self.kv_cache_manager,
             sequences,
             start_positions,
-            new_token_counts,
+            [len(tokens) for tokens in token_lists],
         )
         with torch.inference_mode():
-            logits = run_paged_forward(self.model, context, flat_input)
+            return run_paged_forward(self.model, context, flat_input, last_only=True)[0]
 
-        cu_seqlens = context.cu_seqlens
-        return [
-            self._pick_token(logits[0, int(cu_seqlens[index + 1]) - 1], seq)
-            for index, seq in enumerate(sequences)
-        ]
-
-    def _forward_group(
-        self,
-        sequences: List[Sequence],
-        is_prefill: bool,
-    ) -> List[int]:
+    def _run_group(self, sequences: List[Sequence], is_prefill: bool) -> List[Sequence]:
         if self.model is None or not callable(getattr(self.model, "forward", None)):
-            token_lists, _ = self._group_inputs(sequences, is_prefill)
-            return [
-                self._local_generate_step(
-                    seq.seq_id, tokens, is_prefill=is_prefill, seq=seq
-                )[0]
-                for seq, tokens in zip(sequences, token_lists)
-            ]
-        return self._paged_forward_group(sequences, is_prefill)
+            return self._run_remote(sequences, is_prefill)
+        try:
+            logits = self._paged_forward(sequences)
+        except Exception:
+            if len(sequences) > 1:
+                # One bad request must not end the others. Writing KV again is harmless.
+                logger.exception("Forward pass failed, running its sequences one by one")
+                return [f for seq in sequences for f in self._run_group([seq], is_prefill)]
+            return self._log_failed(sequences[0])
+
+        failed: List[Sequence] = []
+        for row, seq in zip(logits, sequences):
+            try:
+                self.kv_cache_manager.cache_computed_blocks(seq)
+                if seq.num_computed == seq.total_len:  # otherwise more of the prompt is left
+                    self._append_token(seq, self._pick_token(row, seq))
+            except Exception:
+                failed.extend(self._log_failed(seq))
+        return failed
+
+    def _run_remote(self, sequences: List[Sequence], is_prefill: bool) -> List[Sequence]:
+        failed: List[Sequence] = []
+        for seq, tokens in zip(sequences, self._group_inputs(sequences)[0]):
+            try:
+                token, _ = self._local_generate_step(seq.seq_id, tokens, is_prefill=is_prefill, seq=seq)
+                self._append_token(seq, token)
+            except Exception:
+                failed.extend(self._log_failed(seq))
+        return failed
+
+    def _append_token(self, seq: Sequence, token_id: int) -> None:
+        seq.append_token(token_id)
+        self.metrics.on_token(seq)
+
+    def _free(self, seq: Sequence, reason: str = "abort") -> None:
+        self.scheduler.free_sequence(seq, reason)
+        self.metrics.on_finished(seq)
+
+    @staticmethod
+    def _log_failed(seq: Sequence) -> List[Sequence]:
+        # Its slots are reserved but the KV may be unwritten: not resumable.
+        logger.exception("Forward pass failed, ending sequence %s", seq.seq_id)
+        return [seq]
 
     def step(self) -> Dict[str, List[Sequence]]:
         with self._scheduler_lock:
@@ -251,45 +263,27 @@ class LLMEngine:
 
             prefills = outputs.scheduled_prefills
             decodes = outputs.scheduled_decodes
+            failed: List[Sequence] = list(outputs.failed_sequences)
+            all_active_seqs = failed + prefills + decodes
+            for seq in prefills:
+                self.metrics.on_scheduled(seq)
 
-            if not prefills and not decodes:
+            if not all_active_seqs:
                 return {"finished": [], "running": []}
 
-            all_active_seqs = prefills + decodes
-
-        failed: List[Sequence] = []
         for sequences, is_prefill in ((prefills, True), (decodes, False)):
-            if not sequences:
-                continue
-            valid = []
-            for seq in sequences:
-                if self.kv_cache_manager is not None and getattr(seq, 'block_table', None) is None:
-                    continue
-                valid.append(seq)
-            if not valid:
-                continue
-            try:
-                next_tokens = self._forward_group(valid, is_prefill)
-            except Exception:
-                # Slots are reserved but their KV may be unwritten: not resumable.
-                logger.exception(
-                    "Forward pass failed, ending sequences %s",
-                    [seq.seq_id for seq in valid],
-                )
-                failed.extend(valid)
-                continue
-            for seq, next_token in zip(valid, next_tokens):
-                seq.append_token(next_token)
+            if sequences:
+                failed.extend(self._run_group(sequences, is_prefill))
 
         with self._scheduler_lock:
             for seq in failed:
-                self.scheduler.free_sequence(seq, "error")
+                seq.finish("error")
 
             finished = [s for s in all_active_seqs if s.status == SequenceStatus.FINISHED]
             running = [s for s in all_active_seqs if s.status == SequenceStatus.RUNNING]
 
             for seq in finished:
-                self.scheduler.free_sequence(seq)
+                self._free(seq)
 
             if self.update_event is not None:
                 self.update_event.set()
