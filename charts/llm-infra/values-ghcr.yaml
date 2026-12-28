@@ -2,9 +2,9 @@
 engine:
   image:
     repository: ghcr.io/pakanor/llm-engine
-    tag: main
+    tag: 23871ef0f5339660fa78fc57aee40af2d7fa13b8
 
 controlplane:
   image:
     repository: ghcr.io/pakanor/llm-controlplane
-    tag: main
+    tag: 23871ef0f5339660fa78fc57aee40af2d7fa13b8
