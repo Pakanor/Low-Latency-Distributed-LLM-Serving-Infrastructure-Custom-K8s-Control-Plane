@@ -6,11 +6,12 @@ import os
 import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Awaitable, Callable, Optional
 
 import httpx
 from fastapi import FastAPI
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse
 from starlette.requests import ClientDisconnect, Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -60,6 +61,7 @@ class Router:
     retries: int = 0
     disconnects: int = 0
     no_replica: int = 0
+    broken_streams: int = 0
 
     def ready(self) -> list[Replica]:
         return [replica for replica in self.replicas.values() if replica.ready]
@@ -153,7 +155,11 @@ class Router:
                 if upstream.status_code < 400:
                     self.affinity.record(replica.url, chain)
                     self.affinity_hits += hit
-                await _relay(upstream, send)
+                try:
+                    await _relay(upstream, send)
+                except httpx.TransportError:
+                    self.broken_streams += 1
+                    raise
             finally:
                 replica.in_flight -= 1
                 if upstream is not None:
@@ -174,17 +180,24 @@ class Router:
         )
 
     def render_metrics(self) -> str:
-        lines = [
-            f"router_ready_replicas {len(self.ready())}",
-            f"router_affinity_hits_total {self.affinity_hits}",
-            f"router_retries_total {self.retries}",
-            f"router_client_disconnects_total {self.disconnects}",
-            f"router_no_replica_total {self.no_replica}",
+        replicas = self.replicas.values()
+        families = [
+            ("router_ready_replicas", "gauge", "Engine replicas that get requests.", len(self.ready())),
+            ("router_affinity_hits_total", "counter", "Requests sent to a replica that knew their start.", self.affinity_hits),
+            ("router_retries_total", "counter", "Requests tried on another replica.", self.retries),
+            ("router_client_disconnects_total", "counter", "Clients that left early.", self.disconnects),
+            ("router_no_replica_total", "counter", "Requests refused because no replica was ready.", self.no_replica),
+            ("router_broken_streams_total", "counter", "Answers cut off because the engine went away.", self.broken_streams),
+            ("router_requests_total", "counter", "Requests sent to a replica.", {r.url: r.requests for r in replicas}),
+            ("router_in_flight", "gauge", "Requests running on a replica.", {r.url: r.in_flight for r in replicas}),
         ]
-        for replica in self.replicas.values():
-            label = f'{{replica="{replica.url}"}}'
-            lines.append(f"router_requests_total{label} {replica.requests}")
-            lines.append(f"router_in_flight{label} {replica.in_flight}")
+        lines = []
+        for name, kind, description, value in families:
+            lines += [f"# HELP {name} {description}", f"# TYPE {name} {kind}"]
+            if isinstance(value, dict):
+                lines += [f'{name}{{replica="{url}"}} {count}' for url, count in value.items()]
+            else:
+                lines.append(f"{name} {value}")
         return "\n".join(lines) + "\n"
 
 
@@ -289,7 +302,11 @@ def create_app(config: Optional[RouterConfig] = None, discover: Optional[Discove
 
     @app.get("/metrics")
     async def router_metrics():
-        return PlainTextResponse(router.render_metrics())
+        return PlainTextResponse(router.render_metrics(), media_type="text/plain; version=0.0.4")
+
+    @app.get("/", include_in_schema=False)
+    async def chat():
+        return FileResponse(Path(__file__).with_name("chat.html"))
 
     # Plain ASGI routes: the router controls streaming and disconnects itself.
     for path in ("/v1/completions", "/generate"):

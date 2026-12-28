@@ -215,6 +215,7 @@ def test_engine_death_mid_stream_is_visible_and_not_retried():
         else:
             raise AssertionError("a truncated answer looked complete")
         assert sum(len(engine.bodies) for engine in engines) == 1
+        assert "router_broken_streams_total 1" in (await client.get("/metrics")).text
 
     with_router([FakeEngine] * 2, scenario)
 
@@ -315,3 +316,26 @@ def test_body_is_forwarded_unchanged_even_if_it_is_not_valid():
             return JSONResponse({"detail": await request.json()}, 422)
 
     with_router([Strict], scenario)
+
+
+def test_metrics_are_typed_and_labelled():
+    async def scenario(client, router, engines):
+        await finish(client, engines[0])
+        response = await client.get("/metrics")
+        lines = response.text.splitlines()
+        assert response.headers["content-type"].startswith("text/plain; version=0.0.4")
+        assert "# TYPE router_requests_total counter" in lines
+        assert f'router_requests_total{{replica="{engines[0].url}"}} 1' in lines
+        assert "router_broken_streams_total 0" in lines
+
+    with_router([FakeEngine], scenario)
+
+
+def test_chat_page():
+    async def scenario(client, router, engines):
+        response = await client.get("/")
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/html")
+        assert "v1/completions" in response.text
+
+    with_router([], scenario)

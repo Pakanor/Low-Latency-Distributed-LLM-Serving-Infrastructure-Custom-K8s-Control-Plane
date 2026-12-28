@@ -8,7 +8,7 @@ WORKDIR /srv
 # Same versions as requirements.txt.
 RUN pip install --no-cache-dir fastapi==0.141.1 httpx==0.28.1 uvicorn==0.53.0
 
-COPY *.py controlplane/
+COPY *.py chat.html controlplane/
 
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 
