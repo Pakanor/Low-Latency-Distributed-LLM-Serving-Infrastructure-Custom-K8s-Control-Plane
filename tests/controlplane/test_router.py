@@ -2,7 +2,7 @@
 import asyncio
 import json
 import socket
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import httpx
 import uvicorn
@@ -58,11 +58,18 @@ class FakeEngine:
         self.disconnected.set()
 
 
+class Server(uvicorn.Server):
+    # Overlapping servers would leave a stopped one's SIGTERM handler behind, and
+    # sse-starlette would then end every stream of the tests that run later.
+    def capture_signals(self):
+        return nullcontext()
+
+
 @asynccontextmanager
 async def serve(app):
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
-    server = uvicorn.Server(uvicorn.Config(app, log_level="critical", timeout_graceful_shutdown=1))
+    server = Server(uvicorn.Config(app, log_level="critical", timeout_graceful_shutdown=1))
     task = asyncio.create_task(server.serve(sockets=[sock]))
     while not server.started:
         await asyncio.sleep(0.005)
