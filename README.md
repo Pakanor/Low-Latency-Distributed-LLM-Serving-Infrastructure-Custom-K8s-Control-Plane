@@ -123,11 +123,22 @@ The router (`controlplane/router.py`) sends a request to the replica with free K
 docker build -t llm-engine:dev . && docker build -t llm-controlplane:dev controlplane
 k3d cluster create llm-infra
 k3d image import -c llm-infra llm-engine:dev llm-controlplane:dev
-kubectl apply -f k8s -f k8s/controlplane
-kubectl port-forward svc/llm-router 8080
+helm install llm-infra charts/llm-infra --wait --timeout 10m
+kubectl port-forward svc/llm-router 8080      # chat page and API on http://localhost:8080
+kubectl port-forward svc/llm-grafana 3000     # dashboard on http://localhost:3000
 ```
 
-Checked on a single-node k3d cluster: under 14 parallel clients the second replica was ready after 38 s, and all 104 streams finished although one engine pod was deleted while they ran.
+The chart also installs Prometheus and Grafana (`--set monitoring.enabled=false` leaves them out). The dashboard shows time to first token, gaps between tokens, queue time, KV memory per replica and failures. The histograms behind it are measured in the engine, from the arrival of a request, so network time is not included.
+
+```bash
+bash tools/smoke_k8s.sh                                      # check an installation
+python tools/load.py http://localhost:8080 --clients 14      # load, reports failed streams
+bash tools/chaos.sh kill-pod                                 # or: slow-engine, out-of-memory
+```
+
+`.github/workflows/deploy.yml` builds both images, scans them, installs the chart on k3d and runs the smoke test with the real model. On `main` it then publishes the images to GHCR and commits their tag to `charts/llm-infra/values-ghcr.yaml`. Argo CD follows that file once `deploy/argocd/application.yaml` is applied.
+
+The router and autoscaler were checked on a single-node k3d cluster: under 14 parallel clients the second replica was ready after 38 s, and all 104 streams finished although one engine pod was deleted while they ran.
 
 ## Tests
 
@@ -160,6 +171,7 @@ bash csrc/build_tests.sh --build-type Release
 
 - CPU only. The GPU was not used and nothing here predicts GPU performance.
 - One model, one length distribution and one memory budget were tested under load. The point where paging starts to win will move with all three.
+- There is no login and no per-user limit, and Grafana is open to everyone who can reach it. Do not expose this to the internet.
 - The router is a single replica and keeps its state in memory.
 - Kubernetes chooses which pod to remove when scaling down. A request that arrives at that moment has about 25 s to finish.
 - The autoscaler was tested with two replicas on one laptop. They share its two cores, so this shows that scaling works, not that it is faster.
