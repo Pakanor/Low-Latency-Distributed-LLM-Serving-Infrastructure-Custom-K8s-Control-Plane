@@ -1,0 +1,146 @@
+# Builds the images once, scans them, runs the chart on k3d with the real model and,
+# on main, publishes exactly those images and points values-ghcr.yaml at them.
+# Argo CD sees that commit and updates the cluster (deploy/argocd/application.yaml).
+name: Deploy
+
+on:
+  push:
+    branches: [main, development]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A started publish must not stop half way.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  K3D_VERSION: v5.9.0
+  K3D_SHA256: 06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0
+
+jobs:
+  test:
+    name: Images and chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.3
+      - name: Lint the chart
+        run: |
+          helm lint --strict charts/llm-infra
+          helm template llm-infra charts/llm-infra -f charts/llm-infra/values-ghcr.yaml > /dev/null
+          helm template llm-infra charts/llm-infra --set autoscaler.enabled=false,monitoring.enabled=false > /dev/null
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build the engine
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          tags: llm-engine:dev
+          load: true
+          cache-from: type=gha,scope=engine
+          cache-to: type=gha,scope=engine,mode=max
+      - name: Build the control plane
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: controlplane
+          tags: llm-controlplane:dev
+          load: true
+
+      # Fails on critical vulnerabilities that already have a fix.
+      - name: Scan the engine
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: llm-engine:dev
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+      - name: Scan the control plane
+        uses: anchore/scan-action@11983a512817154c80a9db660c1a184be7513ed6 # v7.4.3
+        with:
+          image: llm-controlplane:dev
+          severity-cutoff: critical
+          only-fixed: true
+          output-format: table
+
+      - name: Create a cluster
+        run: |
+          curl -fsSLo k3d "https://github.com/k3d-io/k3d/releases/download/$K3D_VERSION/k3d-linux-amd64"
+          echo "$K3D_SHA256  k3d" | sha256sum --check
+          sudo install k3d /usr/local/bin/k3d
+          k3d cluster create ci --no-lb --k3s-arg "--disable=traefik@server:0" --wait
+          k3d image import -c ci llm-engine:dev llm-controlplane:dev
+      - name: Install the chart
+        run: helm install llm-infra charts/llm-infra --wait --timeout 10m
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Use it
+        run: |
+          pip install httpx==0.28.1
+          bash tools/smoke_k8s.sh
+      - name: What went wrong
+        if: failure()
+        run: |
+          kubectl get pods -o wide || true
+          kubectl get events --sort-by=.lastTimestamp | tail -n 40 || true
+          for app in llm-engine llm-router llm-autoscaler llm-prometheus llm-grafana; do
+            echo "=== $app"; kubectl logs -l "app=$app" --tail=60 || true
+          done
+
+      - name: Save the tested images
+        if: github.ref == 'refs/heads/main'
+        run: docker save llm-engine:dev llm-controlplane:dev | zstd -T0 -o images.tar.zst
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.ref == 'refs/heads/main'
+        with:
+          name: images
+          path: images.tar.zst
+          compression-level: 0
+          retention-days: 1
+
+  publish:
+    name: Publish
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: images
+          path: ${{ runner.temp }}
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push the images
+        run: |
+          zstd -dc "$RUNNER_TEMP/images.tar.zst" | docker load
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          for image in llm-engine llm-controlplane; do
+            for tag in "$GITHUB_SHA" main; do
+              docker tag "$image:dev" "ghcr.io/$owner/$image:$tag"
+              docker push "ghcr.io/$owner/$image:$tag"
+            done
+          done
+      # A push made with GITHUB_TOKEN starts no workflow, so this does not loop.
+      - name: Deploy them
+        run: |
+          sed -i -E "s/^( +tag:).*/\1 $GITHUB_SHA/" charts/llm-infra/values-ghcr.yaml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: deploy ${GITHUB_SHA::7}" charts/llm-infra/values-ghcr.yaml
+          git push origin main

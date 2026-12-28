@@ -19,7 +19,9 @@ venv
 bench
 benchmarks
 tests
-k8s
+charts
+deploy
+tools
 csrc/benchmarks
 csrc/tests
 csrc/*_test
