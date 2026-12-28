@@ -28,8 +28,6 @@ rules:
   resourceNames: ["llm-engine-primary"]
   verbs: ["get", "patch"]
 ---
-# RoleBinding subjects need an explicit namespace: change it here if the
-# control plane is not deployed to "default".
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
 metadata:
@@ -41,10 +39,10 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: llm-router
-  namespace: default
+  namespace: {{ .Release.Namespace }}
 - kind: ServiceAccount
   name: llm-autoscaler
-  namespace: default
+  namespace: {{ .Release.Namespace }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -57,4 +55,4 @@ roleRef:
 subjects:
 - kind: ServiceAccount
   name: llm-autoscaler
-  namespace: default
+  namespace: {{ .Release.Namespace }}

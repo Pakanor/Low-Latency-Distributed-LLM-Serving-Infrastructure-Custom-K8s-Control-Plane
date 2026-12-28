@@ -1,3 +1,4 @@
+{{- if .Values.autoscaler.enabled }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -25,7 +26,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: autoscaler
-        image: llm-controlplane:dev
+        image: "{{ .Values.controlplane.image.repository }}:{{ .Values.controlplane.image.tag }}"
         imagePullPolicy: IfNotPresent
         command: ["python", "-m", "controlplane.autoscaler"]
         env:
@@ -34,9 +35,13 @@ spec:
         - name: ENGINE_DEPLOYMENT
           value: "llm-engine-primary"
         - name: MIN_REPLICAS
-          value: "1"
+          value: {{ .Values.autoscaler.minReplicas | quote }}
         - name: MAX_REPLICAS
-          value: "2"
+          value: {{ .Values.autoscaler.maxReplicas | quote }}
+        {{- range $name, $value := .Values.autoscaler.env }}
+        - name: {{ $name }}
+          value: {{ $value | quote }}
+        {{- end }}
         resources:
           requests:
             cpu: "20m"
@@ -49,3 +54,4 @@ spec:
           readOnlyRootFilesystem: true
           capabilities:
             drop: ["ALL"]
+{{- end }}

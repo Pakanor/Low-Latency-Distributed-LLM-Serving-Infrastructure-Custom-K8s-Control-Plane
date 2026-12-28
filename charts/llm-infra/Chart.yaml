@@ -1,0 +1,6 @@
+apiVersion: v2
+name: llm-infra
+description: LLM engine with a paged KV cache, a KV-aware router, an autoscaler and monitoring
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

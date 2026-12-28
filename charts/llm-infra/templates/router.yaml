@@ -14,6 +14,8 @@ spec:
     metadata:
       labels:
         app: llm-router
+      annotations:
+        prometheus.io/scrape: "true"
     spec:
       serviceAccountName: llm-router
       securityContext:
@@ -23,7 +25,7 @@ spec:
           type: RuntimeDefault
       containers:
       - name: router
-        image: llm-controlplane:dev
+        image: "{{ .Values.controlplane.image.repository }}:{{ .Values.controlplane.image.tag }}"
         imagePullPolicy: IfNotPresent
         ports:
         - name: http
@@ -32,7 +34,7 @@ spec:
         - name: ENGINE_SERVICE
           value: "llm-engine-service"
         - name: REPLICA_CAPACITY
-          value: "8"
+          value: {{ .Values.router.replicaCapacity | quote }}
         resources:
           requests:
             cpu: "50m"

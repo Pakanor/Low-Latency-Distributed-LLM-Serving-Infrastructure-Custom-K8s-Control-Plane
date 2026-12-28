@@ -5,7 +5,10 @@ metadata:
   labels:
     app: llm-engine
 spec:
-  # No replicas field: the autoscaler owns it, and applying this file must not reset it.
+  {{- if not .Values.autoscaler.enabled }}
+  replicas: {{ .Values.engine.replicas }}
+  {{- end }}
+  # With the autoscaler there is no replicas field: an upgrade must not reset its number.
   selector:
     matchLabels:
       app: llm-engine
@@ -13,6 +16,8 @@ spec:
     metadata:
       labels:
         app: llm-engine
+      annotations:
+        prometheus.io/scrape: "true"
     spec:
       # preStop + LLM_SHUTDOWN_TIMEOUT must fit in here.
       terminationGracePeriodSeconds: 30
@@ -23,28 +28,29 @@ spec:
         fsGroup: 1000
       containers:
       - name: engine
-        image: llm-engine:dev
-        imagePullPolicy: Never
+        image: "{{ .Values.engine.image.repository }}:{{ .Values.engine.image.tag }}"
+        imagePullPolicy: IfNotPresent
         ports:
-        - containerPort: 8000
+        - name: http
+          containerPort: 8000
         env:
         - name: MODEL_NAME
-          value: "HuggingFaceTB/SmolLM-135M-Instruct"
+          value: {{ .Values.engine.model | quote }}
         - name: LLM_DEVICE
           value: "cpu"
         - name: LLM_DTYPE
           value: "fp32"
         - name: LLM_KV_BUDGET_MIB
-          value: "256"
+          value: {{ .Values.engine.kvBudgetMib | quote }}
         - name: LLM_MAX_MODEL_LEN
-          value: "2048"
+          value: {{ .Values.engine.maxModelLen | quote }}
         # Without this torch starts one thread per host core.
         - name: LLM_NUM_THREADS
-          value: "2"
+          value: {{ .Values.engine.threads | quote }}
         - name: LLM_SHUTDOWN_TIMEOUT
           value: "22"
         - name: REQUEST_TIMEOUT_SECONDS
-          value: "300"
+          value: {{ .Values.engine.requestTimeoutSeconds | quote }}
         securityContext:
           allowPrivilegeEscalation: false
           capabilities:
@@ -55,12 +61,7 @@ spec:
             sleep:
               seconds: 3
         resources:
-          limits:
-            cpu: "2"
-            memory: "2Gi"
-          requests:
-            cpu: "500m"
-            memory: "1Gi"
+          {{- toYaml .Values.engine.resources | nindent 10 }}
         volumeMounts:
         - name: hf-cache-storage
           mountPath: /hf-cache
@@ -87,3 +88,32 @@ spec:
       - name: hf-cache-storage
         persistentVolumeClaim:
           claimName: hf-model-cache-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-engine-service
+  labels:
+    app: llm-engine
+spec:
+  selector:
+    app: llm-engine
+  ports:
+  - name: http
+    port: 8000
+    targetPort: http
+  type: ClusterIP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: hf-model-cache-pvc
+  annotations:
+    # The downloaded model outlives an uninstall.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+  - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.engine.modelCacheSize }}

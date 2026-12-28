@@ -1,0 +1,130 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-grafana
+data:
+  datasource.yaml: |
+    apiVersion: 1
+    datasources:
+    - name: Prometheus
+      uid: prometheus
+      type: prometheus
+      url: http://llm-prometheus:9090
+      isDefault: true
+      jsonData:
+        timeInterval: {{ .Values.monitoring.scrapeInterval }}
+  provider.yaml: |
+    apiVersion: 1
+    providers:
+    - name: llm-infra
+      type: file
+      options:
+        path: /dashboards
+  llm-serving.json: |
+    {{- .Files.Get "dashboards/llm-serving.json" | trim | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-grafana
+  labels:
+    app: llm-grafana
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: llm-grafana
+  template:
+    metadata:
+      labels:
+        app: llm-grafana
+      annotations:
+        # Restart when the dashboard or the data source changes.
+        checksum/config: {{ printf "%s %s" (.Files.Get "dashboards/llm-serving.json") .Values.monitoring.scrapeInterval | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 472
+        runAsGroup: 472
+        fsGroup: 472
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: grafana
+        image: {{ .Values.monitoring.grafanaImage }}
+        env:
+        # Read-only for everyone who can reach it, and no admin account at all:
+        # the dashboard comes from the chart. Do not expose it to the internet.
+        - name: GF_AUTH_ANONYMOUS_ENABLED
+          value: "true"
+        - name: GF_AUTH_DISABLE_LOGIN_FORM
+          value: "true"
+        - name: GF_SECURITY_DISABLE_INITIAL_ADMIN_CREATION
+          value: "true"
+        - name: GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH
+          value: /dashboards/llm-serving.json
+        - name: GF_ANALYTICS_REPORTING_ENABLED
+          value: "false"
+        - name: GF_ANALYTICS_CHECK_FOR_UPDATES
+          value: "false"
+        - name: GF_PLUGINS_PREINSTALL_DISABLED
+          value: "true"
+        ports:
+        - name: http
+          containerPort: 3000
+        readinessProbe:
+          httpGet:
+            path: /api/health
+            port: http
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: config
+          mountPath: /etc/grafana/provisioning/datasources/datasource.yaml
+          subPath: datasource.yaml
+        - name: config
+          mountPath: /etc/grafana/provisioning/dashboards/provider.yaml
+          subPath: provider.yaml
+        - name: config
+          mountPath: /dashboards/llm-serving.json
+          subPath: llm-serving.json
+        - name: data
+          mountPath: /var/lib/grafana
+        - name: tmp
+          mountPath: /tmp
+      volumes:
+      - name: config
+        configMap:
+          name: llm-grafana
+      - name: data
+        emptyDir: {}
+      - name: tmp
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-grafana
+  labels:
+    app: llm-grafana
+spec:
+  selector:
+    app: llm-grafana
+  ports:
+  - name: http
+    port: 3000
+    targetPort: http
+{{- end }}

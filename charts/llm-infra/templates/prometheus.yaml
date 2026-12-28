@@ -1,0 +1,119 @@
+{{- if .Values.monitoring.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: llm-prometheus
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: llm-prometheus
+rules:
+- apiGroups: [""]
+  resources: ["pods"]
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: llm-prometheus
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: llm-prometheus
+subjects:
+- kind: ServiceAccount
+  name: llm-prometheus
+  namespace: {{ .Release.Namespace }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: llm-prometheus
+data:
+  prometheus.yml: |
+    {{- tpl (.Files.Get "files/prometheus.yml") . | trim | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: llm-prometheus
+  labels:
+    app: llm-prometheus
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: llm-prometheus
+  template:
+    metadata:
+      labels:
+        app: llm-prometheus
+      annotations:
+        # Restart when the configuration changes.
+        checksum/config: {{ tpl (.Files.Get "files/prometheus.yml") . | sha256sum }}
+    spec:
+      serviceAccountName: llm-prometheus
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+        fsGroup: 65534
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+      - name: prometheus
+        image: {{ .Values.monitoring.prometheusImage }}
+        args:
+        - --config.file=/etc/prometheus/prometheus.yml
+        - --storage.tsdb.path=/data
+        - --storage.tsdb.retention.time={{ .Values.monitoring.retention }}
+        ports:
+        - name: http
+          containerPort: 9090
+        readinessProbe:
+          httpGet:
+            path: /-/ready
+            port: http
+          periodSeconds: 5
+        resources:
+          requests:
+            cpu: 50m
+            memory: 128Mi
+          limits:
+            cpu: 500m
+            memory: 384Mi
+        securityContext:
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop: ["ALL"]
+        volumeMounts:
+        - name: config
+          mountPath: /etc/prometheus
+        - name: data
+          mountPath: /data
+      volumes:
+      - name: config
+        configMap:
+          name: llm-prometheus
+      # History is lost with the pod, which is enough for a demo.
+      - name: data
+        emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: llm-prometheus
+  labels:
+    app: llm-prometheus
+spec:
+  selector:
+    app: llm-prometheus
+  ports:
+  - name: http
+    port: 9090
+    targetPort: http
+{{- end }}

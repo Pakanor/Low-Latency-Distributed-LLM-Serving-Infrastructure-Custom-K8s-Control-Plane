@@ -1,0 +1,46 @@
+# Defaults for local images (see README). values-ghcr.yaml uses the published ones.
+# Object names are fixed, so install the chart once per namespace.
+
+engine:
+  image:
+    repository: llm-engine
+    tag: dev
+  model: HuggingFaceTB/SmolLM-135M-Instruct
+  kvBudgetMib: 256
+  maxModelLen: 2048
+  # Without a limit torch starts one thread per host core.
+  threads: 2
+  requestTimeoutSeconds: 300
+  # Used only when the autoscaler is off; otherwise it owns the number.
+  replicas: 1
+  modelCacheSize: 10Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+controlplane:
+  image:
+    repository: llm-controlplane
+    tag: dev
+
+router:
+  # Requests one engine runs at once (its max batch size).
+  replicaCapacity: 8
+
+autoscaler:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 2
+  # Extra settings by environment variable, e.g. DOWN_SAMPLES: "12".
+  env: {}
+
+monitoring:
+  enabled: true
+  scrapeInterval: 5s
+  retention: 7d
+  prometheusImage: prom/prometheus:v3.17.0
+  grafanaImage: grafana/grafana:13.4.1
