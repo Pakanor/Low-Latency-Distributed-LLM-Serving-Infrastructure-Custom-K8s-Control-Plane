@@ -122,7 +122,7 @@ The router (`controlplane/router.py`) sends a request to the replica with free K
 ```bash
 docker build -t llm-engine:dev . && docker build -t llm-controlplane:dev controlplane
 k3d cluster create llm-infra
-k3d image import -c llm-infra llm-engine:dev llm-controlplane:dev
+bash tools/k3d_import.sh llm-infra
 helm install llm-infra charts/llm-infra --wait --timeout 10m
 kubectl port-forward svc/llm-router 8080      # chat page and API on http://localhost:8080
 kubectl port-forward svc/llm-grafana 3000     # dashboard on http://localhost:3000

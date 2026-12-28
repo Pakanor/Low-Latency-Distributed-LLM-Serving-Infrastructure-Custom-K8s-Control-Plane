@@ -73,7 +73,7 @@ jobs:
           echo "$K3D_SHA256  k3d" | sha256sum --check
           sudo install k3d /usr/local/bin/k3d
           k3d cluster create ci --no-lb --k3s-arg "--disable=traefik@server:0" --wait
-          k3d image import -c ci llm-engine:dev llm-controlplane:dev
+          bash tools/k3d_import.sh ci
       - name: Install the chart
         run: helm install llm-infra charts/llm-infra --wait --timeout 10m
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
